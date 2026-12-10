@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "atlas/field/FieldSet.h"
+
 #include "eckit/config/LocalConfiguration.h"
 #include "eckit/config/YAMLConfiguration.h"
 #include "oops/assimilation/instantiateLocalEnsembleSolverFactory.h"
@@ -138,13 +140,23 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
       }
       // change of resolution control geometry -> ensemble geometry (model-specific)
       const StateSet_ ctlEns(*geometry, *ctlNative);
-      // variables to recentre (must be present in both the control and the ensemble)
+      // Variables to recentre: by default the increment (analysis) variables, so that the shift
+      // is added like an analysis increment and the model derives the remaining state
+      // variables consistently (e.g. MPAS-JEDI: p, rho, theta by hydrostatic balance and the
+      // edge-normal wind u from the cell winds). Recentring all state variables directly is
+      // wrong for fields a change of resolution cannot carry (edge fields, integer fields).
       const Variables recvars = fullConfig.has("driver.recentering variables")
                                 ? Variables(fullConfig, "driver.recentering variables")
-                                : statevars;
+                                : incvars;
       for (size_t it = 0; it < ens_xx.time_size(); ++it) {
         Increment_ shift(*geometry, recvars, ens_xx.times()[it]);
         shift.diff(ctlEns[it], bkg_mean[it]);           // x_c^L - mean(x_b)
+        // A change of resolution only fills the interior points of ctlEns (MPAS-JEDI sets the
+        // halo to zero), so the halo part of the difference is meaningless: keep the interior
+        // only (fromFieldSet copies interior points and resets the halo), as for any increment.
+        atlas::FieldSet shiftFset;
+        shift.toFieldSet(shiftFset);
+        shift.fromFieldSet(shiftFset);
         for (size_t jj = 0; jj < nens; ++jj) ens_xx(it, jj) += shift;
       }
       bkg_mean = ens_xx.ens_mean();                     // == x_c^L (to round-off)
