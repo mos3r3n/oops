@@ -120,6 +120,10 @@ StochasticGETKF<MODEL, OBS>::StochasticGETKF(ObsSpaces_ & obspaces, const Geomet
     eivec_(this->nanal_, this->nanal_),
     useSVD_(this->svdRequested(config)) {
   Log::trace() << "StochasticGETKF<MODEL, OBS>::create starting" << std::endl;
+  if (config.has("local ensemble DA.hybrid")) {
+    throw eckit::NotImplemented("`local ensemble DA.hybrid` (static ensemble) is only "
+                                "implemented for the deterministic GETKF", Here());
+  }
   Log::trace() << "StochasticGETKF<MODEL, OBS>::create done" << std::endl;
 }
 

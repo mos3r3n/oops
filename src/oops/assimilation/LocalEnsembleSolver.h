@@ -20,6 +20,7 @@
 
 #include "eckit/config/Configuration.h"
 #include "eckit/config/LocalConfiguration.h"
+#include "eckit/exception/Exceptions.h"
 #include "oops/assimilation/SubensembleSplitter.h"
 #include "oops/base/Departures.h"
 #include "oops/base/DeparturesEnsemble.h"
@@ -109,6 +110,17 @@ class LocalEnsembleSolver {
   /// update background ensemble \p bg to analysis ensemble \p an for all points on this PE
   virtual void measurementUpdate(const IncrementSet_ & bg,
                                  IncrementSet_ & an);
+
+  /// Hook called once on every task at the start of measurementUpdate(bg, an), after all
+  /// innovations (including those of a control member) and masks are final. Solvers can use it
+  /// for set-up that needs global reductions over the observations. Default: nothing, but
+  /// refuse a hybrid (static ensemble) configuration, which only the deterministic GETKF uses.
+  virtual void prepareUpdate() {
+    if (hybridRequested_) {
+      throw eckit::NotImplemented("`local ensemble DA.hybrid` (static ensemble) is only "
+                                  "implemented for the deterministic GETKF", Here());
+    }
+  }
 
   /// update background ensemble \p bg to analysis ensemble \p an at a grid point location \p i
   virtual void measurementUpdate(const Eigen::VectorXd &,
@@ -232,6 +244,8 @@ class LocalEnsembleSolver {
   /// the ensemble geometry), so modulated (GETKF) H(x) perturbations are taken relative to
   /// H(xbmean_) rather than to the ensemble-mean H(x)
   bool useControl_;
+  /// "local ensemble DA.hybrid" present (static ensemble hybrid covariance)
+  bool hybridRequested_;
 };
 
 // -----------------------------------------------------------------------------
@@ -256,6 +270,7 @@ LocalEnsembleSolver<MODEL, OBS>::LocalEnsembleSolver(ObsSpaces_ & obspaces,
 
   useLinearObserver_ = config.getBool("local ensemble DA.use linear observer", false);
   useControl_ = config.getBool("driver.use control member", false);
+  hybridRequested_ = config.has("local ensemble DA.hybrid");
   if (config.has("local ensemble DA.unperturbed obs ensemble member index")) {
     unperturbedIdx_ = config.getInt("local ensemble DA.unperturbed obs ensemble member index");
     if (unperturbedIdx_ < 0 || unperturbedIdx_ >= static_cast<int>(nens)) {
@@ -359,6 +374,7 @@ LocalEnsembleSolver<MODEL, OBS>::computeNergerLocalR(
 template <typename MODEL, typename OBS>
 void LocalEnsembleSolver<MODEL, OBS>::measurementUpdate
 (const IncrementSet_ & bkg_pert, IncrementSet_ & ana_pert) {
+  this->prepareUpdate();
   for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
     // create the local subset of observations
     Departures_ locvector(this->obspaces_);

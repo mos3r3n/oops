@@ -1,0 +1,68 @@
+# LocalEnsembleDA: dual-resolution control member and hybrid (static-ensemble) GETKF
+
+Branch `mpas-jedi-4.0.1` (oops 1.13.0). Neither feature is part of upstream oops.
+
+## 1. Control member (possibly at higher resolution)
+
+```yaml
+geometry: {...}            # ensemble resolution: solver, perturbations, ensemble H(x)
+background: {...}
+control geometry: {...}    # optional; control resolution (default: `geometry`)
+control member: {...}      # single state, same valid time(s) as the background
+driver:
+  use control member: true
+  recentering variables: [...]   # optional (default: ensemble state variables)
+output control analysis: {...}   # x_c^H + I_{L->H}(mean(x_a) - x_c^L) on `control geometry`
+output control increment: {...}  # optional
+```
+
+* The background ensemble is recentred on the control interpolated to the ensemble geometry.
+* Innovations, QC and obs errors come from H(control) at the control resolution
+  (`hofx_control0`, `ombg_control`); obs rejected by the ensemble H(x) stay rejected.
+* With `read HX from disk`, `hofx_control0` must have been written by the observer job.
+
+## 2. Hybrid covariance with a static ensemble (deterministic GETKF only)
+
+The modulated dynamic ensemble Z_e is augmented with the anomalies X_s of N_s static (e.g.
+climatological) states:
+
+    Z = [ sqrt(alpha) Z_e , sqrt((1-alpha) f_s (k-1)/(N_s-1)) X_s ]
+    Z Z^T/(k-1) = alpha C o P_e + (1-alpha) f_s B_s
+
+and the gain-form GETKF update `xa = xb + Z wa`, `Xa = Xb + Z Wa` is applied. The mean update
+is the Kalman update with the hybrid covariance; the dynamic members are updated with the
+reduced (square-root) gain of the hybrid covariance. The static ensemble is not updated.
+This is the batch (ensemble-space) equivalent of DART's static-ensemble hybrid (El Gharamti 2021)
+and of the climatologically augmented LETKF (Kretschmer et al. 2015).
+
+```yaml
+local ensemble DA:
+  solver: GETKF
+  fortran ETKF: false              # required (Fortran core assumes neig*nens columns)
+  vertical localization: {...}
+  hybrid:
+    static members:                # read like `background`; dates = background dates
+      members from template:
+        template: {...}
+        pattern: "%mem%"
+        nmembers: 200
+    weight: 0.5                    # alpha (weight of the dynamic covariance), prior if adaptive
+    adaptive weight: false         # true: posterior mode of alpha given all innovations
+    weight sd: 0.1                 # prior sd of alpha (adaptive only)
+    weight file: alpha.txt         # optional: prior read from it (if present), posterior written
+    scaling: 1.0                   # f_s; < 0: estimated, (sum d^2 - sum R) / sum HB_sH^T
+    modulate static members: false # true: vertical modulation also for the static anomalies
+```
+
+* H of the static anomalies: nonlinear `H(xbmean + X_s,j) - H(xbmean)`, or the linearized H when
+  `use linear observer: true`. Saved as `hofxs0_<eig>_<j>` (read back with `read HX from disk`).
+* Adaptive alpha: maximises the Gaussian likelihood of all assimilated innovations,
+  d_i ~ N(0, R_i + alpha HP_eH^T_ii + (1-alpha) f_s HB_sH^T_ii), times the N(weight, weight sd^2)
+  prior; global sums count each observation once (Halo distribution safe). Use `weight file` to
+  carry alpha from cycle to cycle. Combining adaptive alpha with `scaling < 0` is allowed but
+  weakly identified (f_s then makes the static part alone match the innovation variance).
+* Multiplicative inflation (`mult`) inflates both parts; RTPP/RTPS act on the dynamic members.
+* Cost: local eigenproblem of size neig*k + N_s (or neig*(k + N_s) with modulated static members),
+  and N_s (or neig*N_s) extra H(x) evaluations per cycle. Keep N_s in the hundreds, or use
+  leading EOFs of the climatology as static members.
+* Not available: stochastic GETKF, LETKF, cross validation, spatially varying alpha.
