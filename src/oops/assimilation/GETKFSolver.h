@@ -192,6 +192,11 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
     // initialize HZb_
     HZb_ = std::make_unique<DeparturesEnsemble_>(this->obspaces_, nanal_);
 
+    // reference for the modulated perturbations: H(xbmean) when the ensemble is recentred on a
+    // control member (xbmean + Z_k(x_i - xbmean) are centred on xbmean), else mean H(x)
+    Observations_ yref(yb_mean);
+    if (this->useControl()) yref.read("hofx_y_mean_xb" + std::to_string(iteration));
+
     // read modulated ensemble
     Observations_ ytmp(yb_mean);
     size_t ii = 0;
@@ -202,7 +207,7 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
       for (size_t ieig = 0; ieig < neig_; ++ieig) {
         ytmp.read("hofxm"+std::to_string(iteration)+"_"+std::to_string(ieig+1)+
                       "_"+std::to_string(iens+1));
-        HZb_->setData(ii, ytmp - yb_mean);
+        HZb_->setData(ii, ytmp - yref);
         ii = ii + 1;
       }
     }
@@ -308,6 +313,11 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
       // initialize HZb_
       HZb_ = std::make_unique<DeparturesEnsemble_>(this->obspaces_, nanal_);
 
+      // reference for the modulated perturbations: H(xbmean) when the ensemble is recentred on
+      // a control member (xbmean + Z_k(x_i - xbmean) are centred on xbmean), else mean H(x)
+      Observations_ yref(yb_mean);
+      if (this->useControl()) yref.read("hofx_y_mean_xb" + std::to_string(iteration));
+
       // don't save QC filters, obs bias, ob errors, h(x) for the modulated ensemble members
       eckit::LocalConfiguration config;
       config.set("save hofx", false);
@@ -343,7 +353,7 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
                               Rmat, qcflags);
           // mask H(x) ensemble perturbations - i.e. make sure that obs that have
           // failed QC on one ensemble member fail for all
-          Departures_ tmpDep = tmpObs - yb_mean;
+          Departures_ tmpDep = tmpObs - yref;
           this->updateAssimilatedMask(tmpDep);
           HZb_->setData(ii, tmpDep);
           tmpObs.save("hofxm"+std::to_string(iteration)+"_"+std::to_string(ieig+1)+

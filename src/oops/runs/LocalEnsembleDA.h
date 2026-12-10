@@ -112,10 +112,44 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
       incvars += statevars;
     }
     StateSet_ bkg_mean = ens_xx.ens_mean();
-    // if control member is present use that instead of the ensemble mean
-    if (fullConfig.getBool("driver.use control member", false)) {
-      StateSet_ controlMember(*geometry, eckit::LocalConfiguration(fullConfig, "control member"));
-      bkg_mean = controlMember;
+
+    // Optional control member, possibly at a higher resolution than the ensemble
+    // ("control geometry"; defaults to the ensemble geometry). Dual-resolution design:
+    //  - the ensemble is recentred on the control interpolated to the ensemble geometry, x_c^L,
+    //    so that model- and observation-space perturbations are both centred on it;
+    //  - innovations, QC and obs errors come from H(x_c^H), the control at its own resolution
+    //    (LocalEnsembleSolver::computeControlInnovations, saved as hofx_control0);
+    //  - the solver runs at ensemble resolution, and the mean analysis increment is mapped back
+    //    to the control geometry and added to x_c^H ("output control analysis").
+    const bool useControl = fullConfig.getBool("driver.use control member", false);
+    std::unique_ptr<Geometry_> ctlGeometry;
+    std::unique_ptr<StateSet_> ctlNative;  // control member at its own resolution
+    if (useControl) {
+      if (fullConfig.has("control geometry")) {
+        ctlGeometry = std::make_unique<Geometry_>(
+            eckit::LocalConfiguration(fullConfig, "control geometry"), this->getComm());
+      }
+      const Geometry_ & ctlGeom = ctlGeometry ? *ctlGeometry : *geometry;
+      ctlNative = std::make_unique<StateSet_>(
+          ctlGeom, eckit::LocalConfiguration(fullConfig, "control member"));
+      if (ctlNative->ens_size() != 1 || ctlNative->times() != ens_xx.times()) {
+        throw eckit::BadValue("`control member` must be a single member with the same valid "
+                              "times as the ensemble background", Here());
+      }
+      // change of resolution control geometry -> ensemble geometry (model-specific)
+      const StateSet_ ctlEns(*geometry, *ctlNative);
+      // variables to recentre (must be present in both the control and the ensemble)
+      const Variables recvars = fullConfig.has("driver.recentering variables")
+                                ? Variables(fullConfig, "driver.recentering variables")
+                                : statevars;
+      for (size_t it = 0; it < ens_xx.time_size(); ++it) {
+        Increment_ shift(*geometry, recvars, ens_xx.times()[it]);
+        shift.diff(ctlEns[it], bkg_mean[it]);           // x_c^L - mean(x_b)
+        for (size_t jj = 0; jj < nens; ++jj) ens_xx(it, jj) += shift;
+      }
+      bkg_mean = ens_xx.ens_mean();                     // == x_c^L (to round-off)
+      Log::info() << "LocalEnsembleDA: background ensemble recentred on the control member"
+                  << std::endl;
     }
 
     util::printRunStats("LocalEnsembleDA before solver ctor");
@@ -150,6 +184,19 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
     ombg.save("ombg");
     if (do_test_prints) {
        Log::test() << "background y - H(x): " << std::endl << ombg << std::endl;
+    }
+
+    // innovations (and QC / obs errors) from the control member at its own resolution
+    if (useControl) {
+      const Observations_ ycontrol = solver->computeControlInnovations(
+          ctlGeometry ? *ctlGeometry : *geometry, *ctlNative, 0,
+          fullConfig.getBool("driver.read HX from disk", false));
+      const Departures_ ombgControl(yobs - ycontrol);
+      ombgControl.save("ombg_control");
+      if (do_test_prints) {
+        Log::test() << "H(x) control background: " << std::endl << ycontrol << std::endl;
+        Log::test() << "background y - H(x) control: " << std::endl << ombgControl << std::endl;
+      }
     }
 
     // quit early if running in observer-only mode
@@ -237,6 +284,28 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
       eckit::LocalConfiguration outConfig(fullConfig, "output");
       outConfig.set("member", 0);
       ana_mean.write(outConfig);
+    }
+
+    // control analysis at the control's own resolution:
+    // x_c^a = x_c^H + I_{L->H}(mean(x_a) - x_c^L)
+    if (useControl && fullConfig.has("output control analysis")) {
+      const Geometry_ & ctlGeom = ctlGeometry ? *ctlGeometry : *geometry;
+      const eckit::LocalConfiguration ctlOut(fullConfig, "output control analysis");
+      const bool saveCtlInc = fullConfig.has("output control increment");
+      for (size_t it = 0; it < ana_mean.time_size(); ++it) {
+        Increment_ dx(*geometry, incvars, ana_mean[it].validTime());
+        dx.diff(ana_mean[it], bkg_mean[it]);        // mean increment, ensemble geometry
+        const Increment_ dxCtl(ctlGeom, dx);        // mapped to the control geometry
+        State_ xa((*ctlNative)[it]);
+        xa += dxCtl;
+        xa.write(ctlOut);
+        if (saveCtlInc) {
+          dxCtl.write(eckit::LocalConfiguration(fullConfig, "output control increment"));
+        }
+        if (do_test_prints) {
+          Log::test() << "Control analysis :" << xa << std::endl;
+        }
+      }
     }
 
     // save the posterior ensemble

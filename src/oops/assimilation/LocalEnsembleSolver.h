@@ -97,6 +97,15 @@ class LocalEnsembleSolver {
   virtual Observations_ computeHofX(const StateSet_ & xx, size_t iteration,
                       bool readFromDisk);
 
+  /// Dual-resolution control member: replace the innovations by those of the control member
+  /// \p xc, observed on its own geometry \p ctlGeom (e.g. higher resolution than the ensemble):
+  /// omb_ = y - H(xc). Must be called after computeHofX for the same \p iteration. The QC flags,
+  /// obs errors and obs bias of H(xc) replace those saved for H(xbmean); observations rejected
+  /// by the earlier ensemble H(x) remain rejected. Saves H(xc) as hofx_control<iteration>, or
+  /// reads it from there if \p readFromDisk. Returns H(xc) (masked).
+  Observations_ computeControlInnovations(const Geometry_ & ctlGeom, const StateSet_ & xc,
+                                          size_t iteration, bool readFromDisk);
+
   /// update background ensemble \p bg to analysis ensemble \p an for all points on this PE
   virtual void measurementUpdate(const IncrementSet_ & bg,
                                  IncrementSet_ & an);
@@ -120,6 +129,7 @@ class LocalEnsembleSolver {
   /// accessor to obs localizations
   const ObsLocalizations_ & obsloc() const {return *obsloc_;}
   bool useLinearObserver() const { return useLinearObserver_; }
+  bool useControl() const { return useControl_; }
 
   /// Enable Nerger et al. 2012 observation localization regulation
   bool useNergerRegulation() const { return useNergerRegulation_; }
@@ -218,6 +228,10 @@ class LocalEnsembleSolver {
   // compute local inverse R vector with optional Nerger regulation
   Departures_ computeNergerLocalR(const Departures_ & locvector) const;
   bool useLinearObserver_;
+  /// "driver.use control member": the ensemble has been recentred on xbmean_ (the control on
+  /// the ensemble geometry), so modulated (GETKF) H(x) perturbations are taken relative to
+  /// H(xbmean_) rather than to the ensemble-mean H(x)
+  bool useControl_;
 };
 
 // -----------------------------------------------------------------------------
@@ -241,6 +255,7 @@ LocalEnsembleSolver<MODEL, OBS>::LocalEnsembleSolver(ObsSpaces_ & obspaces,
   // initialize and print options
 
   useLinearObserver_ = config.getBool("local ensemble DA.use linear observer", false);
+  useControl_ = config.getBool("driver.use control member", false);
   if (config.has("local ensemble DA.unperturbed obs ensemble member index")) {
     unperturbedIdx_ = config.getInt("local ensemble DA.unperturbed obs ensemble member index");
     if (unperturbedIdx_ < 0 || unperturbedIdx_ >= static_cast<int>(nens)) {
@@ -620,6 +635,74 @@ Observations<OBS> LocalEnsembleSolver<MODEL, OBS>::computeHofX(
 
   // return mean H(x)
   return yb_mean;
+}
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+Observations<OBS> LocalEnsembleSolver<MODEL, OBS>::computeControlInnovations(
+                                                   const Geometry_ & ctlGeom,
+                                                   const StateSet_ & xc,
+                                                   size_t iteration,
+                                                   bool readFromDisk) {
+  util::Timer timer(classname(), "computeControlInnovations");
+  ASSERT(Yb_);  // computeHofX must have been called first
+
+  Observations_ ycontrol(obspaces_);
+  const std::string hofxName = "hofx_control" + std::to_string(iteration);
+  if (readFromDisk) {
+    ycontrol.read(hofxName);
+  } else {
+    // Nonlinear H(x) of the control on its own geometry. GetValues redistributes the obs
+    // locations to the tasks owning them on ctlGeom, so the obs distribution is unchanged.
+    const std::vector<util::DateTime> times = xc.times();
+    const util::Duration flength = times[times.size() - 1] - times[0];
+    const util::Duration default_tstep = (obspaces_.windowEnd() - obspaces_.windowStart()) * 2;
+    State_ init_xx = xc[0];
+    std::unique_ptr<PseudoModel_> pseudomodel(new PseudoModel_(xc, default_tstep));
+    const Model_ model(std::move(pseudomodel));
+    const ModelAux_ moderr(ctlGeom, eckit::LocalConfiguration());
+    const ObsAux_ obsaux(obspaces_, observersconf_);
+
+    // QC flags, obs errors and obs bias of H(xc) overwrite those saved for H(xbmean)
+    eckit::LocalConfiguration config;
+    config.set("save hofx", false);
+    config.set("save qc", true);
+    config.set("save obs errors", true);
+    config.set("save obs bias", true);
+    config.set("iteration", std::to_string(iteration));
+
+    R_.reset(new ObsErrors_(observersconf_, obspaces_));
+    PostProcessor<State_> post;
+    Observers_ hofx(obspaces_, obsconf_);
+    hofx.initialize(ctlGeom, obsaux, *R_, post, config);
+    model.forecast(init_xx, moderr, flength, post);
+    hofx.finalize(ycontrol, qcflags_);
+    ycontrol.save(hofxName);
+    R_->save("ObsError");
+  }
+
+  // Rebuild the assimilated mask from the control's QC / obs errors, the control departures and
+  // the (already masked) ensemble H(x) perturbations, i.e. an observation is assimilated only if
+  // it passed QC for the control and has valid H(x) for every member.
+  initializeAssimilatedMask();
+  Observations_ yobs(obspaces_, "ObsValue");
+  omb_ = yobs - ycontrol;
+  updateAssimilatedMask(omb_);
+  Departures_ tmpDeps(obspaces_);
+  for (size_t iens = 0; iens < Yb_->size(); ++iens) {
+    tmpDeps = Yb_->getData(iens);
+    updateAssimilatedMask(tmpDeps);
+  }
+  for (size_t iens = 0; iens < Yb_->size(); ++iens) {
+    tmpDeps = Yb_->getData(iens);
+    applyAssimilatedMask(tmpDeps);
+    Yb_->setData(iens, tmpDeps);
+  }
+  applyAssimilatedMask(omb_);
+  applyAssimilatedMask(ycontrol);
+  // (modulated GETKF perturbations need no re-masking: the local update packs them through
+  // a localization vector that has the assimilated mask applied)
+  return ycontrol;
 }
 // -----------------------------------------------------------------------------
 
