@@ -33,6 +33,7 @@
 #include "oops/base/DeparturesEnsemble.h"
 #include "oops/base/Geometry.h"
 #include "oops/base/IncrementSet.h"
+#include "oops/base/LocalIncrement.h"
 #include "oops/base/ObsEnsemble.h"
 #include "oops/base/ObsErrors.h"
 #include "oops/base/Observations.h"
@@ -66,6 +67,11 @@ namespace oops {
  * is applied with the hybrid covariance (climatologically augmented LETKF, Kretschmer et al.
  * 2015; static-ensemble hybrid with adaptive weight after El Gharamti 2021 / DART). f_s and alpha
  * can be estimated from the innovations (see prepareUpdate). The static ensemble is not updated.
+ * Prior multiplicative inflation ("inflation.mult") scales the dynamic columns only.
+ * "perturbation update": "ensemble" (default) updates the members with the ensemble-only GETKF
+ * gain, so their spread is reduced as P_e implies while the mean uses the hybrid gain; "hybrid"
+ * applies the hybrid reduced gain to the members too (more spread reduction when f_s B_s > P_e).
+ * 3D (single valid time) only.
  */
 template <typename MODEL, typename OBS>
 class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
@@ -159,6 +165,9 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   double hybScaling_ = 1.0;                   ///< f_s: scaling of the static covariance
   double colScaleDyn_ = 1.0;                  ///< sqrt(alpha)
   double colScaleStatic_ = 0.0;               ///< sqrt((1-alpha) f_s (k-1)/(N_s-1))
+  bool pertUpdateHybrid_ = false;             ///< members updated with the hybrid gain
+  bool staticSubset_ = false;                 ///< staticPert_ holds staticVars_ only
+  Variables staticVars_;                      ///< variables with static perturbations
   std::unique_ptr<IncrementSet_> staticPert_;  ///< static anomalies (unscaled)
   std::unique_ptr<DeparturesEnsemble_> HXs_;   ///< static anomalies in obs space (unscaled)
 
@@ -172,6 +181,20 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   void readStaticHofX(size_t iteration, const Observations_ & yref);
   /// Hybrid: global estimates of f_s and alpha from the innovations
   void computeHybridCoefficients();
+  /// Hybrid: weights of the augmented ensemble (wa_, and Wa_ for the chosen perturbation update)
+  void computeHybridWeights(const Eigen::VectorXd & dy, const Eigen::MatrixXf & HZ,
+                            const Eigen::MatrixXf & HXs, const Eigen::MatrixXf & YbOrig,
+                            const ObsErrors_ & R);
+  /// Hybrid: mean weights (Yc R^-1 Yc^T + (k-1) I)^-1 Yc R^-1 dy by Cholesky, in the smaller of
+  /// ensemble space and local observation space
+  Eigen::VectorXf hybridMeanWeights(const Eigen::VectorXd & dy, const Eigen::MatrixXf & Yc,
+                                    const ObsErrors_ & R) const;
+  /// Hybrid: static anomalies at grid point \p i on the layout of \p bkg (incvars), modulated
+  /// if "modulate static members"
+  Eigen::MatrixXd staticLocal(const IncrementSet_ & bkg, const GeometryIterator_ & i,
+                              size_t itime) const;
+  /// Hybrid: static anomaly \p js on the increment variables (zero where no static field)
+  void staticIncrement(size_t js, Increment4D_ & dx) const;
   /// Copy the fields \p vars of \p src into \p dst (same geometry, interior points)
   static void copyVariables(const Increment_ & src, Increment_ & dst, const Variables & vars) {
     atlas::FieldSet fin, fout;
@@ -271,6 +294,16 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
       throw eckit::BadValue("local ensemble DA.hybrid needs exactly one of `static members` "
                             "(full states) or `static perturbations` (perturbation files)", Here());
     }
+    if (xbmean.times().size() != 1) {
+      throw eckit::NotImplemented("local ensemble DA.hybrid is for 3D (one valid time) only",
+                                  Here());
+    }
+    const std::string pupd = hybConf_.getString("perturbation update", "ensemble");
+    if (pupd != "ensemble" && pupd != "hybrid") {
+      throw eckit::BadValue("local ensemble DA.hybrid.perturbation update must be `ensemble` or "
+                            "`hybrid`", Here());
+    }
+    pertUpdateHybrid_ = (pupd == "hybrid");
   }
   Log::trace() << "DeterministicGETKF<MODEL, OBS>::create done" << std::endl;
 }
@@ -306,9 +339,18 @@ void DeterministicGETKF<MODEL, OBS>::readStaticPerturbations() {
         }
       }
     }
-    if (svars == this->incvars_) {
+    staticVars_ = svars;
+    if (svars == this->incvars_ || !modulateStatic_) {
+      // stored on the static variables only; the other increment variables are zero and are
+      // filled in locally (staticLocal, staticIncrement), which saves memory for a subset
+      staticSubset_ = !(svars == this->incvars_);
       staticPert_ = std::make_unique<IncrementSet_>(pin);
+      if (staticSubset_) {
+        Log::info() << "DeterministicGETKF hybrid: static perturbations for " << svars
+                    << ", zero for the other increment variables" << std::endl;
+      }
     } else {
+      // modulated static members need the full increment layout
       std::vector<int> members(nstatic_);
       std::iota(members.begin(), members.end(), 0);
       staticPert_ = std::make_unique<IncrementSet_>(geometry_, this->incvars_,
@@ -332,6 +374,8 @@ void DeterministicGETKF<MODEL, OBS>::readStaticPerturbations() {
                             "times as the background ensemble", Here());
     }
     nstatic_ = xs.ens_size();
+    staticVars_ = this->incvars_;
+    staticSubset_ = false;
     const StateSet_ xsmean = xs.ens_mean();
     std::vector<int> members(nstatic_);
     std::iota(members.begin(), members.end(), 0);
@@ -343,6 +387,55 @@ void DeterministicGETKF<MODEL, OBS>::readStaticPerturbations() {
   nstaticCols_ = modulateStatic_ ? neig_ * nstatic_ : nstatic_;
   Log::info() << "DeterministicGETKF hybrid: " << nstatic_ << " static members, "
               << nstaticCols_ << " static columns" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void DeterministicGETKF<MODEL, OBS>::staticIncrement(size_t js, Increment4D_ & dx) const {
+  for (size_t it = 0; it < staticPert_->time_size(); ++it) {
+    if (staticSubset_) {
+      dx[it].zero();
+      copyVariables((*staticPert_)(it, js), dx[it], staticVars_);
+    } else {
+      dx[it] = (*staticPert_)(it, js);
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+Eigen::MatrixXd DeterministicGETKF<MODEL, OBS>::staticLocal(const IncrementSet_ & bkg,
+                                                            const GeometryIterator_ & i,
+                                                            size_t itime) const {
+  if (modulateStatic_) return vertloc_.modulateIncrement(*staticPert_, i, itime);
+  Eigen::MatrixXd Xs;
+  if (!staticSubset_) {
+    staticPert_->packEigen(Xs, i, itime);
+    return Xs;
+  }
+  // place the static variables at their positions in the increment-variable column
+  const LocalIncrement full = bkg(itime, 0).getLocal(i);
+  const Variables & fvars = full.getVars();
+  const std::vector<int> & flens = full.getVarLens();
+  std::vector<size_t> foff(fvars.size(), 0);
+  for (size_t jv = 1; jv < fvars.size(); ++jv) foff[jv] = foff[jv - 1] + flens[jv - 1];
+  Xs = Eigen::MatrixXd::Zero(full.getVals().size(), nstatic_);
+  for (size_t js = 0; js < nstatic_; ++js) {
+    const LocalIncrement loc = (*staticPert_)(itime, js).getLocal(i);
+    const Variables & svars = loc.getVars();
+    const std::vector<int> & slens = loc.getVarLens();
+    const std::vector<double> & vals = loc.getVals();
+    size_t soff = 0;
+    for (size_t jv = 0; jv < svars.size(); ++jv) {
+      const size_t kv = fvars.find(svars[jv].name());
+      ASSERT(slens[jv] == flens[kv]);
+      for (int jl = 0; jl < slens[jv]; ++jl) Xs(foff[kv] + jl, js) = vals[soff + jl];
+      soff += slens[jv];
+    }
+  }
+  return Xs;
 }
 
 // -----------------------------------------------------------------------------
@@ -365,7 +458,7 @@ void DeterministicGETKF<MODEL, OBS>::computeStaticHofX(size_t iteration,
     Log::info() << " DeterministicGETKF::computeHofX starting static member " << js+1
                 << std::endl;
     Increment4D_ dx(geometry_, this->incvars_, times);
-    for (size_t it = 0; it < times.size(); ++it) dx[it] = (*staticPert_)(it, js);
+    staticIncrement(js, dx);
     const size_t ncol = modulateStatic_ ? neig_ : 1;
     if (modulateStatic_) vertloc_.modulateIncrement(dx, Ztmp);
     for (size_t ieig = 0; ieig < ncol; ++ieig) {
@@ -425,7 +518,8 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridCoefficients() {
     tmp *= this->Yb_->getData(iens);
     se2 += tmp;
   }
-  se2 *= 1.0 / (nens_ - 1.0);
+  // as used in the update: prior multiplicative inflation applies to the dynamic part only
+  se2 *= this->inflopt_.getDouble("mult", 1.0) / (nens_ - 1.0);
   Departures_ ss2(this->obspaces_);                 // static variance of H(x) (unscaled)
   ss2.zero();
   for (size_t js = 0; js < nstaticCols_; ++js) {
@@ -447,32 +541,44 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridCoefficients() {
   ss2.mask(valid);
   Departures_ ones(this->obspaces_);
   ones.ones();
-  // Obs spaces used for the estimates: "estimation obs spaces" if given, else those with static
-  // variance (e.g. radar reflectivity is left out when its static perturbations are zero, since
-  // its innovations carry no information on B_s and would bias f_s and alpha).
-  const std::vector<std::string> estNames =
-      hybConf_.getStringVector("estimation obs spaces", std::vector<std::string>());
-  std::vector<bool> use(this->obspaces_.size(), true);
+  // Obs spaces used for the estimates.
+  //  f_s: "scaling obs spaces", else those with static variance (radar reflectivity has none when
+  //       its static perturbations are zero, and would make f_s blow up);
+  //  alpha: "weight obs spaces", else all (radar then pulls alpha towards the ensemble, which is
+  //       the only covariance that can explain its innovations).
+  // "estimation obs spaces" (older option) sets both.
+  const std::vector<std::string> none;
+  const std::vector<std::string> estNames = hybConf_.getStringVector("estimation obs spaces", none);
+  const std::vector<std::string> fsNames = hybConf_.getStringVector("scaling obs spaces", estNames);
+  const std::vector<std::string> alNames = hybConf_.getStringVector("weight obs spaces", estNames);
+  auto listed = [](const std::vector<std::string> & names, const std::string & name) {
+    return std::find(names.begin(), names.end(), name) != names.end();
+  };
+  std::vector<bool> useFs(this->obspaces_.size(), true);
+  std::vector<bool> useAl(this->obspaces_.size(), true);
   for (size_t jj = 0; jj < this->obspaces_.size(); ++jj) {
     const std::string name = this->obspaces_[jj].obsname();
     const double ssj = ss2[jj].dot_product_with(ones[jj]);   // global, same on all tasks
-    use[jj] = estNames.empty() ? (ssj > 0.0)
-                               : (std::find(estNames.begin(), estNames.end(), name) !=
-                                  estNames.end());
-    Log::info() << "DeterministicGETKF hybrid: obs space " << name << " sum HBsH' = " << ssj
-                << (use[jj] ? " (used for f_s, alpha)" : " (not used for f_s, alpha)") << std::endl;
+    const double sej = se2[jj].dot_product_with(ones[jj]);
+    useFs[jj] = fsNames.empty() ? (ssj > 0.0) : listed(fsNames, name);
+    useAl[jj] = alNames.empty() ? true : listed(alNames, name);
+    Log::info() << "DeterministicGETKF hybrid: obs space " << name << " sum HPeH' = " << sej
+                << ", sum HBsH' = " << ssj << (useFs[jj] ? ", used" : ", not used")
+                << " for f_s" << (useAl[jj] ? ", used" : ", not used") << " for alpha"
+                << std::endl;
   }
-  auto dsum = [&](const Departures_ & aa, const Departures_ & bb) {
+  auto dsum = [&](const std::vector<bool> & use, const Departures_ & aa,
+                  const Departures_ & bb) {
     double sum = 0.0;
     for (size_t jj = 0; jj < this->obspaces_.size(); ++jj) {
       if (use[jj]) sum += aa[jj].dot_product_with(bb[jj]);
     }
     return sum;
   };
-  const double sumd2 = dsum(d2, ones);
-  const double sumso2 = dsum(so2, ones);
-  const double sumss2 = dsum(ss2, ones);
-  const double sumse2 = dsum(se2, ones);
+  const double sumd2 = dsum(useFs, d2, ones);
+  const double sumso2 = dsum(useFs, so2, ones);
+  const double sumss2 = dsum(useFs, ss2, ones);
+  const double sumse2 = dsum(useAl, se2, ones);
 
   // f_s: scaling of the static covariance. "scaling" > 0: that value; < 0: estimated so that
   // the static covariance alone matches the innovation variance (DART hyb_scaling < 0).
@@ -520,7 +626,7 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridCoefficients() {
       t *= ith;                                      // d2/theta^2
       Departures_ u(ith);
       u -= t;                                        // 1/theta - d2/theta^2
-      return -0.5 * dsum(dl, u) - (al - prior) / v;
+      return -0.5 * dsum(useAl, dl, u) - (al - prior) / v;
     };
     if (score(0.0) <= 0.0) {
       hybWeight_ = 0.0;
@@ -544,11 +650,13 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridCoefficients() {
     out << std::setprecision(10) << hybWeight_ << std::endl;
   }
 
-  colScaleDyn_ = std::sqrt(hybWeight_);
+  // dynamic columns carry the prior multiplicative inflation (applied to P_e only)
+  colScaleDyn_ = std::sqrt(hybWeight_ * this->inflopt_.getDouble("mult", 1.0));
   colScaleStatic_ = std::sqrt((1.0 - hybWeight_) * hybScaling_ * (nens_ - 1.0) /
                               (nstatic_ - 1.0));
-  Log::info() << "DeterministicGETKF hybrid: sum d2 = " << sumd2 << ", sum R = " << sumso2
-              << ", sum HPeH' = " << sumse2 << ", sum HBsH' = " << sumss2 << std::endl;
+  Log::info() << "DeterministicGETKF hybrid (f_s obs spaces): sum d2 = " << sumd2
+              << ", sum R = " << sumso2 << ", sum HBsH' = " << sumss2
+              << "; (alpha obs spaces) sum HPeH' = " << sumse2 << std::endl;
   Log::info() << "DeterministicGETKF hybrid: scaling f_s = " << hybScaling_
               << ", weight alpha = " << hybWeight_ << " (prior " << prior << ")" << std::endl;
   Log::test() << "Hybrid scaling f_s = " << hybScaling_ << ", weight alpha = " << hybWeight_
@@ -562,22 +670,12 @@ void DeterministicGETKF<MODEL, OBS>::prepareUpdate() {
   if (!hybrid_ || !HXs_) return;
   util::Timer timer(classname(), "prepareUpdate");
   computeHybridCoefficients();
-
-  // augmented H(Z) = [sqrt(alpha) H(Z_e), sqrt((1-alpha) f_s (k-1)/(N_s-1)) H(X_s)]
-  auto HZaug = std::make_unique<DeparturesEnsemble_>(this->obspaces_, nanal_ + nstaticCols_);
-  for (size_t ii = 0; ii < nanal_; ++ii) {
-    Departures_ tmp = HZb_->getData(ii);
-    tmp *= colScaleDyn_;
-    HZaug->setData(ii, tmp);
-  }
-  for (size_t js = 0; js < nstaticCols_; ++js) {
-    Departures_ tmp = HXs_->getData(js);
-    tmp *= colScaleStatic_;
-    HZaug->setData(nanal_ + js, tmp);
-  }
-  HZb_ = std::move(HZaug);
-  Wa_.resize(nanal_ + nstaticCols_, nens_);
+  // The augmented H(Z) = [sqrt(alpha infl) H(Z_e), sqrt((1-alpha) f_s (k-1)/(N_s-1)) H(X_s)] is
+  // formed locally at each grid point (no global copy of the obs-space ensemble).
   wa_.resize(nanal_ + nstaticCols_);
+  Wa_.resize(pertUpdateHybrid_ ? nanal_ + nstaticCols_ : nanal_, nens_);
+  Log::info() << "DeterministicGETKF hybrid: members updated with the "
+              << (pertUpdateHybrid_ ? "hybrid" : "ensemble-only") << " gain" << std::endl;
   hybridActive_ = true;
 }
 
@@ -869,30 +967,81 @@ void DeterministicGETKF<MODEL, OBS>::computeWeights(const Eigen::VectorXd & dy,
 // -----------------------------------------------------------------------------
 
 template <typename MODEL, typename OBS>
+Eigen::VectorXf DeterministicGETKF<MODEL, OBS>::hybridMeanWeights(const Eigen::VectorXd & dy,
+                                                                  const Eigen::MatrixXf & Yc,
+                                                                  const ObsErrors_ & R) const {
+  // Yc: (ncols, nobs), R^-1 = diag(r). wa = (Yc R^-1 Yc^T + (k-1) I)^-1 Yc R^-1 dy
+  //                                       = Yc (Yc^T Yc + (k-1) R)^-1 dy   (push-through)
+  const Eigen::MatrixXd Y = Yc.cast<double>();
+  const Eigen::VectorXd r = R.local_invVarR();
+  const double c = nens_ - 1.0;
+  Eigen::VectorXd w;
+  if (Y.rows() <= Y.cols() || !(r.array() > 0.0).all()) {
+    Eigen::MatrixXd A = Y * r.asDiagonal() * Y.transpose();
+    A.diagonal().array() += c;
+    const Eigen::VectorXd rhs = Y * r.cwiseProduct(dy);
+    const Eigen::LLT<Eigen::MatrixXd> llt(A);
+    w = (llt.info() == Eigen::Success) ? Eigen::VectorXd(llt.solve(rhs))
+                                       : Eigen::VectorXd(A.ldlt().solve(rhs));
+  } else {
+    Eigen::MatrixXd B = Y.transpose() * Y;
+    B.diagonal() += c * r.cwiseInverse();
+    const Eigen::LLT<Eigen::MatrixXd> llt(B);
+    const Eigen::VectorXd z = (llt.info() == Eigen::Success) ? Eigen::VectorXd(llt.solve(dy))
+                                                            : Eigen::VectorXd(B.ldlt().solve(dy));
+    w = Y * z;
+  }
+  return w.cast<float>();
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void DeterministicGETKF<MODEL, OBS>::computeHybridWeights(const Eigen::VectorXd & dy,
+                                                          const Eigen::MatrixXf & HZ,
+                                                          const Eigen::MatrixXf & HXs,
+                                                          const Eigen::MatrixXf & YbOrig,
+                                                          const ObsErrors_ & R) {
+  util::Timer timer(classname(), "computeHybridWeights");
+  Eigen::MatrixXf Yc(HZ.rows() + HXs.rows(), HZ.cols());
+  Yc << static_cast<float>(colScaleDyn_) * HZ, static_cast<float>(colScaleStatic_) * HXs;
+  if (pertUpdateHybrid_) {
+    // hybrid reduced gain for the members; inflation is already in the dynamic columns
+    oops::detGETKF_computeWeights(dy.cast<float>(), Yc, YbOrig, R, 1.0f, useSVD_, wa_, Wa_);
+  } else {
+    // mean: hybrid gain (Cholesky, no eigendecomposition of the augmented matrix);
+    // members: the standard GETKF perturbation update with the dynamic ensemble only
+    wa_ = hybridMeanWeights(dy, Yc, R);
+    Eigen::VectorXf waDyn;
+    const float infl = this->inflopt_.getFloat("mult", 1.0);
+    oops::detGETKF_computeWeights(dy.cast<float>(), HZ, YbOrig, R, infl, useSVD_, waDyn, Wa_);
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
 void DeterministicGETKF<MODEL, OBS>::applyWeights(const IncrementSet_ & bkg_pert,
                                                   IncrementSet_ & ana_pert,
                                                   const GeometryIterator_ & i) {
   util::Timer timer(classname(), "applyWeights");
 
   if (hybridActive_) {
-    // as detETKF_applyWeights with vertical localization, but with the augmented ensemble
-    // Xc = [sqrt(alpha) Z_e, sqrt((1-alpha) f_s (k-1)/(N_s-1)) X_s] at this grid point
+    // Xc = [sqrt(alpha infl) Z_e, sqrt((1-alpha) f_s (k-1)/(N_s-1)) X_s] at this grid point;
+    // mean xa = Xc wa; members Xb + Xc Wa ("hybrid") or Xb + Z_e Wa ("ensemble")
     for (size_t itime = 0; itime < bkg_pert.time_size(); ++itime) {
       Eigen::MatrixXd Xb;
       bkg_pert.packEigen(Xb, i, itime);
       const Eigen::MatrixXd Xdyn = vertloc_.modulateIncrement(bkg_pert, i, itime);
-      Eigen::MatrixXd Xs;
-      if (modulateStatic_) {
-        Xs = vertloc_.modulateIncrement(*staticPert_, i, itime);
-      } else {
-        staticPert_->packEigen(Xs, i, itime);
-      }
+      const Eigen::MatrixXd Xs = staticLocal(bkg_pert, i, itime);
       ASSERT(Xs.rows() == Xdyn.rows());
       ASSERT(static_cast<size_t>(Xdyn.cols() + Xs.cols()) == nanal_ + nstaticCols_);
       Eigen::MatrixXd Xc(Xdyn.rows(), Xdyn.cols() + Xs.cols());
       Xc << colScaleDyn_ * Xdyn, colScaleStatic_ * Xs;
       const Eigen::VectorXd xa = oops::ETKF_updateEnsembleMean(Xc, wa_.cast<double>());
-      Eigen::MatrixXd Xa = oops::GETKF_updateEnsemblePerturbation(Xb, Xc * Wa_.cast<double>());
+      Eigen::MatrixXd Xa = pertUpdateHybrid_
+        ? oops::GETKF_updateEnsemblePerturbation(Xb, Xc * Wa_.cast<double>())
+        : oops::GETKF_updateEnsemblePerturbation(Xb, Xdyn * Wa_.cast<double>());
       oops::ETKF_posteriorInflation(Xb, Xa, this->inflopt_);
       oops::ETKF_updateAnalysis(Xa, xa);
       ana_pert.setEigen(Xa, i, itime);
@@ -927,7 +1076,13 @@ void DeterministicGETKF<MODEL, OBS>::measurementUpdate(const Eigen::VectorXd & l
   */
   const Eigen::MatrixXf local_Yb_mat_f = (this->Yb_)->packEigen(locvector);
   const Eigen::MatrixXf local_HZ_mat_f = (this->HZb_)->packEigen(locvector);
-  this->computeWeights(local_omb_vec, local_HZ_mat_f, local_Yb_mat_f, R);
+  if (hybridActive_) {
+    const Eigen::MatrixXf local_HXs_mat_f = HXs_->packEigen(locvector);
+    this->computeHybridWeights(local_omb_vec, local_HZ_mat_f, local_HXs_mat_f, local_Yb_mat_f,
+                               R);
+  } else {
+    this->computeWeights(local_omb_vec, local_HZ_mat_f, local_Yb_mat_f, R);
+  }
   this->applyWeights(bkg_pert, ana_pert, i);
 }
 

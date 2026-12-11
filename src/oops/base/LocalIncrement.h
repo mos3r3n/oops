@@ -25,6 +25,7 @@ class LocalIncrement: public util::Printable {
 
   const oops::Variables & getVars() const {return vars_;}
   const std::vector<double> & getVals() const {return vals_;}
+  const std::vector<int> & getVarLens() const {return varlens_;}
   void setVals(std::vector<double> &);
 
   /// Linear algebra operators

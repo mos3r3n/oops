@@ -30,12 +30,15 @@ output control increment: {...}  # optional
 The modulated dynamic ensemble Z_e is augmented with the anomalies X_s of N_s static (e.g.
 climatological) states:
 
-    Z = [ sqrt(alpha) Z_e , sqrt((1-alpha) f_s (k-1)/(N_s-1)) X_s ]
-    Z Z^T/(k-1) = alpha C o P_e + (1-alpha) f_s B_s
+    Z = [ sqrt(alpha infl) Z_e , sqrt((1-alpha) f_s (k-1)/(N_s-1)) X_s ]
+    Z Z^T/(k-1) = alpha infl C o P_e + (1-alpha) f_s B_s       (infl = inflation.mult)
 
-and the gain-form GETKF update `xa = xb + Z wa`, `Xa = Xb + Z Wa` is applied. The mean update
-is the Kalman update with the hybrid covariance; the dynamic members are updated with the
-reduced (square-root) gain of the hybrid covariance. The static ensemble is not updated.
+The mean is updated with the hybrid Kalman gain, `xa = xb + Z wa`. The members are updated
+(`perturbation update`) either with the ensemble-only GETKF gain, `Xa = Xb + Z_e Wa_e`
+(`ensemble`, default: spread reduced as P_e implies, as in EnVar-hybrid + EnKF systems), or with
+the reduced gain of the hybrid covariance, `Xa = Xb + Z Wa` (`hybrid`: when f_s B_s exceeds P_e
+the members lose more spread than the ensemble covariance implies). The static ensemble is not
+updated. 3D (one valid time) only.
 This is the batch (ensemble-space) equivalent of DART's static-ensemble hybrid (El Gharamti 2021)
 and of the climatologically augmented LETKF (Kretschmer et al. 2015).
 
@@ -63,6 +66,9 @@ local ensemble DA:
     weight sd: 0.1                 # prior sd of alpha (adaptive only)
     weight file: alpha.txt         # optional: prior read from it (if present), posterior written
     scaling: 1.0                   # f_s; < 0: estimated, (sum d^2 - sum R) / sum HB_sH^T
+    # scaling obs spaces: [...]    # obs spaces for f_s (default: those with HB_sH^T > 0)
+    # weight obs spaces: [...]     # obs spaces for adaptive alpha (default: all, radar included)
+    perturbation update: ensemble  # or hybrid
     modulate static members: false # true: vertical modulation also for the static anomalies
 ```
 
@@ -73,8 +79,15 @@ local ensemble DA:
   prior; global sums count each observation once (Halo distribution safe). Use `weight file` to
   carry alpha from cycle to cycle. Combining adaptive alpha with `scaling < 0` is allowed but
   weakly identified (f_s then makes the static part alone match the innovation variance).
-* Multiplicative inflation (`mult`) inflates both parts; RTPP/RTPS act on the dynamic members.
-* Cost: local eigenproblem of size neig*k + N_s (or neig*(k + N_s) with modulated static members),
-  and N_s (or neig*N_s) extra H(x) evaluations per cycle. Keep N_s in the hundreds, or use
-  leading EOFs of the climatology as static members.
+* Multiplicative inflation (`mult`) inflates the dynamic part only (also in the f_s/alpha
+  estimates); RTPP/RTPS act on the dynamic members after the update.
+* Localization: horizontal localization is the observation-space (R) localization of each obs
+  space and applies to both parts alike. Vertically, the static anomalies are not localized
+  unless `modulate static members: true`.
+* Cost: with `perturbation update: ensemble` the mean weights are a Cholesky solve in the smaller
+  of ensemble space (neig*k + N_s) and local observation space, and the member weights are the
+  plain GETKF eigenproblem (neig*k). With `hybrid` the eigenproblem has size neig*k + N_s.
+  The augmented obs-space ensemble is formed locally (no global copy); static perturbations for
+  a variable subset are stored for that subset only (unless modulated). N_s (or neig*N_s) extra
+  H(x) evaluations per cycle.
 * Not available: stochastic GETKF, LETKF, cross validation, spatially varying alpha.
