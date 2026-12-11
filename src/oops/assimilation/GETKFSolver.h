@@ -111,6 +111,19 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   /// Hybrid only: estimate f_s and alpha and build the augmented H(Z) (no-op otherwise)
   void prepareUpdate() override;
 
+  /// Also check the modulated (and static) H(x) perturbations for non-finite values
+  void checkObsSpaceFinite() const override {
+    LocalEnsembleSolver<MODEL, OBS>::checkObsSpaceFinite();
+    for (size_t ii = 0; ii < nanal_; ++ii) {
+      this->checkFiniteDepartures(HZb_->getData(ii), "modulated H(x) perturbations, column " +
+                                  std::to_string(ii + 1));
+    }
+    for (size_t js = 0; HXs_ && js < nstaticCols_; ++js) {
+      this->checkFiniteDepartures(HXs_->getData(js), "static H(x) perturbations, column " +
+                                  std::to_string(js + 1));
+    }
+  }
+
   /// entire KF update (computeWeights+applyWeights) for a grid point GeometryIterator_
   void measurementUpdate(const Eigen::VectorXd &,
                          const ObsErrors_ &,

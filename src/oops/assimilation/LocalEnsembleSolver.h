@@ -11,6 +11,7 @@
 #include <Eigen/Dense>
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -115,6 +116,18 @@ class LocalEnsembleSolver {
   /// innovations (including those of a control member) and masks are final. Solvers can use it
   /// for set-up that needs global reductions over the observations. Default: nothing, but
   /// refuse a hybrid (static ensemble) configuration, which only the deterministic GETKF uses.
+  /// Stop with the obs space name if the innovations, obs errors or H(x) perturbations hold
+  /// non-finite values: NaN/Inf are not missing values, so they pass QC and the assimilated
+  /// mask and would turn the analysis into NaN. Called once on every task before the update.
+  virtual void checkObsSpaceFinite() const {
+    checkFiniteDepartures(omb_, "innovations (y - H(x))");
+    checkFiniteDepartures(*invVarR_, "obs error inverse variances");
+    for (size_t iens = 0; iens < Yb_->size(); ++iens) {
+      checkFiniteDepartures(Yb_->getData(iens),
+                            "H(x) perturbations of member " + std::to_string(iens + 1));
+    }
+  }
+
   virtual void prepareUpdate() {
     if (hybridRequested_) {
       throw eckit::NotImplemented("`local ensemble DA.hybrid` (static ensemble) is only "
@@ -173,6 +186,16 @@ class LocalEnsembleSolver {
   std::unique_ptr<oops::SubensembleSplitter> SubensembleSplitter_;  ///< pointer to splitter
 
   bool useNergerRegulation_;  ///< toggle for Nerger observation localisation regulation
+
+  void checkFiniteDepartures(const Departures_ & dep, const std::string & what) const {
+    for (size_t jj = 0; jj < dep.size(); ++jj) {
+      const double dot = dep[jj].dot_product_with(dep[jj]);   // global: same on all tasks
+      if (!std::isfinite(dot)) {
+        throw eckit::BadValue("LocalEnsembleSolver: non-finite " + what + " in obs space " +
+                              obspaces_[jj].obsname(), Here());
+      }
+    }
+  }
 
   /// Create a mask that excludes observations which will not be assimilated (e.g. failed QC) using
   /// a single ensemble member.
@@ -374,6 +397,7 @@ LocalEnsembleSolver<MODEL, OBS>::computeNergerLocalR(
 template <typename MODEL, typename OBS>
 void LocalEnsembleSolver<MODEL, OBS>::measurementUpdate
 (const IncrementSet_ & bkg_pert, IncrementSet_ & ana_pert) {
+  this->checkObsSpaceFinite();
   this->prepareUpdate();
   for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
     // create the local subset of observations
