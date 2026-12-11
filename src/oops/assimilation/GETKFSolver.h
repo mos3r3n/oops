@@ -290,18 +290,21 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
     Log::trace() << "DeterministicGETKF<MODEL, OBS>::constructSubensembleSplitter done"
                  << std::endl;
   }
-  // A fixed weight of 1 (no adaptive weight, no weight file) gives the plain GETKF: the static
-  // part is then switched off entirely (no static files read, no static H(x), no augmented
-  // solve). Set "keep static part at weight 1: true" to run the hybrid code path anyway (tests).
+  // weight >= 1: the static part is switched off entirely (no static files read, no static
+  // H(x), no augmented solve) and the plain GETKF is run; "keep static part at weight 1: true"
+  // runs the hybrid code path at weight 1 anyway (tests). weight <= 0 is an error.
   bool hybridOff = false;
   if (localEnsConfig.has("hybrid")) {
     const eckit::LocalConfiguration hc = localEnsConfig.getSubConfiguration("hybrid");
-    hybridOff = hc.getDouble("weight", 0.5) >= 1.0 && !hc.getBool("adaptive weight", false) &&
-                hc.getString("weight file", "").empty() &&
-                !hc.getBool("keep static part at weight 1", false);
+    const double w = hc.getDouble("weight", 0.5);
+    if (!(w > 0.0)) {
+      throw eckit::BadValue("local ensemble DA.hybrid.weight must be > 0 (weight of the ensemble "
+                            "covariance; 0 would discard the ensemble)", Here());
+    }
+    hybridOff = w >= 1.0 && !hc.getBool("keep static part at weight 1", false);
     if (hybridOff) {
-      Log::info() << "DeterministicGETKF hybrid: weight = 1 (fixed), static part switched off; "
-                  << "running the plain GETKF" << std::endl;
+      Log::info() << "DeterministicGETKF hybrid: weight = " << w << " >= 1, static part "
+                  << "switched off; running the plain GETKF" << std::endl;
     }
   }
   if (localEnsConfig.has("hybrid") && !hybridOff) {
@@ -322,10 +325,7 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
                   << (vertlocStatic_ ? "static vertical localization" : "ensemble's") << ")"
                   << std::endl;
     }
-    hybWeight_ = hybConf_.getDouble("weight", 0.5);
-    if (hybWeight_ < 0.0 || hybWeight_ > 1.0) {
-      throw eckit::BadValue("local ensemble DA.hybrid.weight must be in [0, 1]", Here());
-    }
+    hybWeight_ = std::min(1.0, hybConf_.getDouble("weight", 0.5));
     if (fortranETKF_) {
       throw eckit::BadValue("local ensemble DA.hybrid requires `fortran ETKF: false` (the "
                             "Fortran GETKF core assumes neig*nens columns)", Here());

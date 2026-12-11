@@ -99,6 +99,6 @@ local ensemble DA:
 * `driver.save modulated hofx: false` / `driver.save static hofx: false` (default true) skip
   writing `hofxm<iter>_*` / `hofxs<iter>_*` to the obs spaces. Only for one-step runs; the
   observer job of a split run must write them (checked).
-* `weight: 1.0` with no adaptive weight and no weight file switches the static part off
-  (plain GETKF: no static files read, no static H(x)); `keep static part at weight 1: true`
-  runs the hybrid code path anyway, e.g. to check it reproduces the GETKF.
+* `weight` >= 1 switches the static part off (plain GETKF: no static files read, no static
+  H(x)); `keep static part at weight 1: true` runs the hybrid code path at weight 1 anyway,
+  e.g. to check it reproduces the GETKF. `weight` <= 0 is an error.
