@@ -157,6 +157,7 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
         atlas::FieldSet shiftFset;
         shift.toFieldSet(shiftFset);
         shift.fromFieldSet(shiftFset);
+        checkFinite(shift, "recentring shift x_c^L - mean(x_b)", ctlEns[it]);
         for (size_t jj = 0; jj < nens; ++jj) ens_xx(it, jj) += shift;
       }
       bkg_mean = ens_xx.ens_mean();                     // == x_c^L (to round-off)
@@ -285,6 +286,11 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
 
     // save the posterior mean
     StateSet_ ana_mean = ens_xx.ens_mean();   // calculate analysis mean
+    if (useControl) {
+      for (size_t it = 0; it < ana_mean.time_size(); ++it) {
+        checkFinite(ana_mean[it], "analysis mean (ensemble resolution)");
+      }
+    }
     if (do_test_prints) {
       Log::test() << "Analysis mean :" << ana_mean << std::endl;
     }
@@ -307,9 +313,12 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
       for (size_t it = 0; it < ana_mean.time_size(); ++it) {
         Increment_ dx(*geometry, incvars, ana_mean[it].validTime());
         dx.diff(ana_mean[it], bkg_mean[it]);        // mean increment, ensemble geometry
+        checkFinite(dx, "mean analysis increment (ensemble resolution)", ana_mean[it]);
         const Increment_ dxCtl(ctlGeom, dx);        // mapped to the control geometry
+        checkFinite(dxCtl, "mean analysis increment interpolated to the control geometry");
         State_ xa((*ctlNative)[it]);
         xa += dxCtl;
+        checkFinite(xa, "control analysis (control resolution)");
         xa.write(ctlOut);
         if (saveCtlInc) {
           dxCtl.write(eckit::LocalConfiguration(fullConfig, "output control increment"));
@@ -597,6 +606,31 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
     } else {
       obsConfig.set("obs space.distribution.center", patchCenter);
       obsConfig.set("obs space.distribution.radius", patchRadius);
+    }
+  }
+
+  /// Dual resolution diagnostics: log the norm of \p dx and stop with the per-variable
+  /// statistics (and those of \p ref, if given) if it is not finite (NaN, Inf, or missing
+  /// values from an interpolation)
+  void checkFinite(const Increment_ & dx, const std::string & what,
+                   const State_ * ref = nullptr) const {
+    const double nrm = dx.norm();
+    Log::info() << "LocalEnsembleDA: norm of " << what << " = " << nrm << std::endl;
+    if (!std::isfinite(nrm) || nrm > 1.0e30) {
+      Log::error() << "LocalEnsembleDA: non-finite " << what << ":" << std::endl << dx << std::endl;
+      if (ref) Log::error() << "Reference state:" << std::endl << *ref << std::endl;
+      throw eckit::BadValue("LocalEnsembleDA: non-finite " + what, Here());
+    }
+  }
+  void checkFinite(const Increment_ & dx, const std::string & what, const State_ & ref) const {
+    checkFinite(dx, what, &ref);
+  }
+  void checkFinite(const State_ & xx, const std::string & what) const {
+    const double nrm = xx.norm();
+    Log::info() << "LocalEnsembleDA: norm of " << what << " = " << nrm << std::endl;
+    if (!std::isfinite(nrm) || nrm > 1.0e30) {
+      Log::error() << "LocalEnsembleDA: non-finite " << what << ":" << std::endl << xx << std::endl;
+      throw eckit::BadValue("LocalEnsembleDA: non-finite " + what, Here());
     }
   }
 
