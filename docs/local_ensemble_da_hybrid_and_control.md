@@ -11,15 +11,16 @@ control geometry: {...}    # optional; control resolution (default: `geometry`)
 control member: {...}      # single state, same valid time(s) as the background
 driver:
   use control member: true
-  recentering variables: [...]   # optional (default: increment variables)
+  recentering variables: [...]   # optional (default: state variables)
 output control analysis: {...}   # x_c^H + I_{L->H}(mean(x_a) - x_c^L) on `control geometry`
 output control increment: {...}  # optional
 ```
 
 * The background ensemble is recentred on the control interpolated to the ensemble geometry.
-  The shift x_c^L - mean(x_b) is applied to the increment variables (default) like an analysis
-  increment, interior points only; do not list edge or integer fields (e.g. MPAS `u`, `ivgtyp`)
-  in `recentering variables`, since a change of resolution cannot carry them.
+  The shift x_c^L - mean(x_b) is applied to all state variables by default, interior points
+  only. With a control at another resolution, set `recentering variables` explicitly if the
+  model cannot interpolate some state fields (MPAS-JEDI: edge field `u`, integer fields such
+  as `ivgtyp`); those would otherwise receive a wrong shift.
 * Innovations, QC and obs errors come from H(control) at the control resolution
   (`hofx_control0`, `ombg_control`); obs rejected by the ensemble H(x) stay rejected.
 * With `read HX from disk`, `hofx_control0` must have been written by the observer job.

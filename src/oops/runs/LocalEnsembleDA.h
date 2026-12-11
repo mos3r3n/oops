@@ -140,14 +140,15 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
       }
       // change of resolution control geometry -> ensemble geometry (model-specific)
       const StateSet_ ctlEns(*geometry, *ctlNative);
-      // Variables to recentre: by default the increment (analysis) variables, so that the shift
-      // is added like an analysis increment and the model derives the remaining state
-      // variables consistently (e.g. MPAS-JEDI: p, rho, theta by hydrostatic balance and the
-      // edge-normal wind u from the cell winds). Recentring all state variables directly is
-      // wrong for fields a change of resolution cannot carry (edge fields, integer fields).
+      // Variables to recentre: by default all state variables, so that every member's state,
+      // including diagnostics such as the 10 m winds, is shifted consistently onto the control.
+      // With a control at another resolution, list the variables explicitly if the model's
+      // change of resolution cannot carry some state fields (e.g. MPAS-JEDI: edge field u and
+      // integer fields): those would receive a wrong shift.
       const Variables recvars = fullConfig.has("driver.recentering variables")
                                 ? Variables(fullConfig, "driver.recentering variables")
-                                : incvars;
+                                : statevars;
+      Log::info() << "LocalEnsembleDA: recentring variables: " << recvars << std::endl;
       for (size_t it = 0; it < ens_xx.time_size(); ++it) {
         Increment_ shift(*geometry, recvars, ens_xx.times()[it]);
         shift.diff(ctlEns[it], bkg_mean[it]);           // x_c^L - mean(x_b)
