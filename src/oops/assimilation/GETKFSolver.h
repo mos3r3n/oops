@@ -20,6 +20,9 @@
 #include <utility>
 #include <vector>
 
+#include "atlas/array.h"
+#include "atlas/field.h"
+
 #include "eckit/config/LocalConfiguration.h"
 #include "eckit/exception/Exceptions.h"
 #include "eckit/mpi/Comm.h"
@@ -169,6 +172,31 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   void readStaticHofX(size_t iteration, const Observations_ & yref);
   /// Hybrid: global estimates of f_s and alpha from the innovations
   void computeHybridCoefficients();
+  /// Copy the fields \p vars of \p src into \p dst (same geometry, interior points)
+  static void copyVariables(const Increment_ & src, Increment_ & dst, const Variables & vars) {
+    atlas::FieldSet fin, fout;
+    src.toFieldSet(fin);
+    dst.toFieldSet(fout);
+    for (const std::string & var : vars.variables()) {
+      atlas::Field in = fin[var];
+      atlas::Field out = fout[var];
+      ASSERT(in.shape(0) == out.shape(0) && in.shape(1) == out.shape(1));
+      if (in.datatype() == atlas::array::DataType::kind<double>()) {
+        const auto vin = atlas::array::make_view<double, 2>(in);
+        auto vout = atlas::array::make_view<double, 2>(out);
+        for (atlas::idx_t jj = 0; jj < in.shape(0); ++jj) {
+          for (atlas::idx_t jl = 0; jl < in.shape(1); ++jl) vout(jj, jl) = vin(jj, jl);
+        }
+      } else {
+        const auto vin = atlas::array::make_view<float, 2>(in);
+        auto vout = atlas::array::make_view<float, 2>(out);
+        for (atlas::idx_t jj = 0; jj < in.shape(0); ++jj) {
+          for (atlas::idx_t jl = 0; jl < in.shape(1); ++jl) vout(jj, jl) = vin(jj, jl);
+        }
+      }
+    }
+    dst.fromFieldSet(fout);
+  }
 
   /// Computes weights for ensemble update with local observations
   /// \param[in] omb      Observation departures (nlocalobs)
@@ -256,18 +284,44 @@ void DeterministicGETKF<MODEL, OBS>::readStaticPerturbations() {
     // Perturbation files (e.g. NMC differences f24 - f12) read as increments of the increment
     // variables, with the same valid times as the background. For MPAS-JEDI, read them without
     // the model-to-analysis conversion ("transform model to analysis: false").
-    staticPert_ = std::make_unique<IncrementSet_>(geometry_, this->incvars_,
-                                                  this->xbmean_.times(),
-                                                  hybConf_.getSubConfiguration(
-                                                      "static perturbations"));
-    nstatic_ = staticPert_->ens_size();
+    // The files need only "static perturbation variables" (default: all increment variables);
+    // the other increment variables get a zero static perturbation (e.g. hydrometeors).
+    const Variables svars = hybConf_.has("static perturbation variables")
+                            ? Variables(hybConf_, "static perturbation variables")
+                            : this->incvars_;
+    for (const std::string & var : svars.variables()) {
+      if (!this->incvars_.has(var)) {
+        throw eckit::BadValue("static perturbation variable " + var +
+                              " is not an increment variable", Here());
+      }
+    }
+    IncrementSet_ pin(geometry_, svars, this->xbmean_.times(),
+                      hybConf_.getSubConfiguration("static perturbations"));
+    nstatic_ = pin.ens_size();
     if (hybConf_.getBool("remove perturbation mean", true) && nstatic_ > 1) {
-      const IncrementSet_ pmean = staticPert_->ens_mean();
+      const IncrementSet_ pmean = pin.ens_mean();
       for (size_t js = 0; js < nstatic_; ++js) {
-        for (size_t it = 0; it < staticPert_->time_size(); ++it) {
-          (*staticPert_)(it, js) -= pmean(it, 0);
+        for (size_t it = 0; it < pin.time_size(); ++it) {
+          pin(it, js) -= pmean(it, 0);
         }
       }
+    }
+    if (svars == this->incvars_) {
+      staticPert_ = std::make_unique<IncrementSet_>(pin);
+    } else {
+      std::vector<int> members(nstatic_);
+      std::iota(members.begin(), members.end(), 0);
+      staticPert_ = std::make_unique<IncrementSet_>(geometry_, this->incvars_,
+                                                    this->xbmean_.times(),
+                                                    this->xbmean_.commTime(), members);
+      staticPert_->zero();
+      for (size_t js = 0; js < nstatic_; ++js) {
+        for (size_t it = 0; it < pin.time_size(); ++it) {
+          copyVariables(pin(it, js), (*staticPert_)(it, js), svars);
+        }
+      }
+      Log::info() << "DeterministicGETKF hybrid: static perturbations for " << svars
+                  << ", zero for the other increment variables" << std::endl;
     }
   } else {
     // Full states (e.g. "members from template"), with the same valid times as the background;

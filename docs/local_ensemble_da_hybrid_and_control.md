@@ -52,6 +52,8 @@ local ensemble DA:
     #     template: {date: ..., filename: ..., stream name: ensemble,
     #                transform model to analysis: false}
     # remove perturbation mean: true
+    # static perturbation variables: [...]   # subset of increment variables in the files;
+    #                                        # the others get zero static perturbation
       members from template:
         template: {...}
         pattern: "%mem%"
