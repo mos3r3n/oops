@@ -290,7 +290,21 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
     Log::trace() << "DeterministicGETKF<MODEL, OBS>::constructSubensembleSplitter done"
                  << std::endl;
   }
+  // A fixed weight of 1 (no adaptive weight, no weight file) gives the plain GETKF: the static
+  // part is then switched off entirely (no static files read, no static H(x), no augmented
+  // solve). Set "keep static part at weight 1: true" to run the hybrid code path anyway (tests).
+  bool hybridOff = false;
   if (localEnsConfig.has("hybrid")) {
+    const eckit::LocalConfiguration hc = localEnsConfig.getSubConfiguration("hybrid");
+    hybridOff = hc.getDouble("weight", 0.5) >= 1.0 && !hc.getBool("adaptive weight", false) &&
+                hc.getString("weight file", "").empty() &&
+                !hc.getBool("keep static part at weight 1", false);
+    if (hybridOff) {
+      Log::info() << "DeterministicGETKF hybrid: weight = 1 (fixed), static part switched off; "
+                  << "running the plain GETKF" << std::endl;
+    }
+  }
+  if (localEnsConfig.has("hybrid") && !hybridOff) {
     hybrid_ = true;
     hybConf_ = localEnsConfig.getSubConfiguration("hybrid");
     modulateStatic_ = hybConf_.getBool("modulate static members", false);
