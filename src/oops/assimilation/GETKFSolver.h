@@ -559,6 +559,18 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridCoefficients() {
   ss2.mask(valid);
   Departures_ ones(this->obspaces_);
   ones.ones();
+  // the same quantities normalised by the obs error variance (dimensionless, so that obs of
+  // different units, e.g. surface pressure in Pa and winds in m/s, count alike)
+  Departures_ rinv(so2);
+  rinv.invert();
+  Departures_ nobs(so2);   // 1 for every valid observation
+  nobs *= rinv;
+  Departures_ d2n(d2);
+  d2n *= rinv;
+  Departures_ sen(se2);
+  sen *= rinv;
+  Departures_ ssn(ss2);
+  ssn *= rinv;
   // Obs spaces used for the estimates.
   //  f_s: "scaling obs spaces", else those with static variance (radar reflectivity has none when
   //       its static perturbations are zero, and would make f_s blow up);
@@ -576,14 +588,19 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridCoefficients() {
   std::vector<bool> useAl(this->obspaces_.size(), true);
   for (size_t jj = 0; jj < this->obspaces_.size(); ++jj) {
     const std::string name = this->obspaces_[jj].obsname();
-    const double ssj = ss2[jj].dot_product_with(ones[jj]);   // global, same on all tasks
-    const double sej = se2[jj].dot_product_with(ones[jj]);
+    // global sums, same on all tasks
+    const double nj = nobs[jj].dot_product_with(ones[jj]);
+    const double ssj = ss2[jj].dot_product_with(ones[jj]);
     useFs[jj] = fsNames.empty() ? (ssj > 0.0) : listed(fsNames, name);
     useAl[jj] = alNames.empty() ? true : listed(alNames, name);
-    Log::info() << "DeterministicGETKF hybrid: obs space " << name << " sum HPeH' = " << sej
-                << ", sum HBsH' = " << ssj << (useFs[jj] ? ", used" : ", not used")
-                << " for f_s" << (useAl[jj] ? ", used" : ", not used") << " for alpha"
-                << std::endl;
+    // per-observation means in units of R: consistency needs d2/R ~ 1 + HPH'/R
+    const double nn = std::max(nj, 1.0);
+    Log::info() << "DeterministicGETKF hybrid: obs space " << name << " n = " << nj
+                << ", mean d2/R = " << d2n[jj].dot_product_with(ones[jj]) / nn
+                << ", mean HPeH'/R = " << sen[jj].dot_product_with(ones[jj]) / nn
+                << ", mean HBsH'/R = " << ssn[jj].dot_product_with(ones[jj]) / nn
+                << (useFs[jj] ? ", used" : ", not used") << " for f_s"
+                << (useAl[jj] ? ", used" : ", not used") << " for alpha" << std::endl;
   }
   auto dsum = [&](const std::vector<bool> & use, const Departures_ & aa,
                   const Departures_ & bb) {
@@ -593,13 +610,15 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridCoefficients() {
     }
     return sum;
   };
-  const double sumd2 = dsum(useFs, d2, ones);
-  const double sumso2 = dsum(useFs, so2, ones);
-  const double sumss2 = dsum(useFs, ss2, ones);
-  const double sumse2 = dsum(useAl, se2, ones);
+  // normalised sums (each observation counts in units of its own error variance)
+  const double sumd2 = dsum(useFs, d2n, ones);
+  const double sumso2 = dsum(useFs, nobs, ones);
+  const double sumss2 = dsum(useFs, ssn, ones);
+  const double sumse2 = dsum(useAl, sen, ones);
 
   // f_s: scaling of the static covariance. "scaling" > 0: that value; < 0: estimated so that
-  // the static covariance alone matches the innovation variance (DART hyb_scaling < 0).
+  // the static covariance alone matches the innovation variance (DART hyb_scaling < 0),
+  //   f_s = sum(d2/R - 1) / sum(HBsH'/R).
   const double scaling = hybConf_.getDouble("scaling", 1.0);
   if (scaling > 0.0) {
     hybScaling_ = scaling;
@@ -672,9 +691,9 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridCoefficients() {
   colScaleDyn_ = std::sqrt(hybWeight_ * this->inflopt_.getDouble("mult", 1.0));
   colScaleStatic_ = std::sqrt((1.0 - hybWeight_) * hybScaling_ * (nens_ - 1.0) /
                               (nstatic_ - 1.0));
-  Log::info() << "DeterministicGETKF hybrid (f_s obs spaces): sum d2 = " << sumd2
-              << ", sum R = " << sumso2 << ", sum HBsH' = " << sumss2
-              << "; (alpha obs spaces) sum HPeH' = " << sumse2 << std::endl;
+  Log::info() << "DeterministicGETKF hybrid (f_s obs spaces, in units of R): sum d2/R = "
+              << sumd2 << ", n = " << sumso2 << ", sum HBsH'/R = " << sumss2
+              << "; (alpha obs spaces) sum HPeH'/R = " << sumse2 << std::endl;
   Log::info() << "DeterministicGETKF hybrid: scaling f_s = " << hybScaling_
               << ", weight alpha = " << hybWeight_ << " (prior " << prior << ")" << std::endl;
   Log::test() << "Hybrid scaling f_s = " << hybScaling_ << ", weight alpha = " << hybWeight_

@@ -65,7 +65,7 @@ local ensemble DA:
     adaptive weight: false         # true: posterior mode of alpha given all innovations
     weight sd: 0.1                 # prior sd of alpha (adaptive only)
     weight file: alpha.txt         # optional: prior read from it (if present), posterior written
-    scaling: 1.0                   # f_s; < 0: estimated, (sum d^2 - sum R) / sum HB_sH^T
+    scaling: 1.0                   # f_s; < 0: estimated, sum(d^2/R - 1) / sum(HB_sH^T/R)
     # scaling obs spaces: [...]    # obs spaces for f_s (default: those with HB_sH^T > 0)
     # weight obs spaces: [...]     # obs spaces for adaptive alpha (default: all, radar included)
     perturbation update: ensemble  # or hybrid
