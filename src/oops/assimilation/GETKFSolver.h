@@ -151,6 +151,8 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   size_t nanal_;
   bool fortranETKF_;
   const bool useSVD_;
+  bool saveModulatedHofX_ = true;   ///< write hofxm<iter>_<eig>_<mem> to the obs spaces
+  bool saveStaticHofX_ = true;      ///< write hofxs<iter>_<eig>_<j> to the obs spaces
 
   std::unique_ptr<DeparturesEnsemble_> HZb_;
 
@@ -260,6 +262,15 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
     fortranETKF_(config.getBool("local ensemble DA.fortran ETKF", true)),
     useSVD_(this->svdRequested(config)) {
   Log::trace() << "DeterministicGETKF<MODEL, OBS>::create starting" << std::endl;
+  // Modulated and static H(x) are written to the obs spaces only for a later solver job
+  // ("read HX from disk"); in a one-step run they can be skipped to save I/O and memory.
+  saveModulatedHofX_ = config.getBool("driver.save modulated hofx", true);
+  saveStaticHofX_ = config.getBool("driver.save static hofx", true);
+  if (config.getBool("driver.run as observer only", false) &&
+      !(saveModulatedHofX_ && saveStaticHofX_)) {
+    throw eckit::BadValue("driver.run as observer only needs `save modulated hofx` and `save "
+                          "static hofx` (the solver job reads them back)", Here());
+  }
   // pre-allocate transformation matrices
   Wa_.resize(nanal_, nens);
   wa_.resize(nanal_);
@@ -486,10 +497,12 @@ void DeterministicGETKF<MODEL, OBS>::computeStaticHofX(size_t iteration,
       observe(dx, tmpDep);          // H perturbation of the (unscaled) static anomaly
       this->updateAssimilatedMask(tmpDep);
       HXs_->setData(ii, tmpDep);
-      Observations_ tmpObs(yref);
-      tmpObs += tmpDep;
-      tmpObs.save("hofxs" + std::to_string(iteration) + "_" + std::to_string(ieig+1) + "_" +
-                  std::to_string(js+1));
+      if (saveStaticHofX_) {
+        Observations_ tmpObs(yref);
+        tmpObs += tmpDep;
+        tmpObs.save("hofxs" + std::to_string(iteration) + "_" + std::to_string(ieig+1) + "_" +
+                    std::to_string(js+1));
+      }
       ++ii;
     }
   }
@@ -848,10 +861,12 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
                                            posttl, posttrajtl, tmpDeps);
           this->updateAssimilatedMask(tmpDeps);
           HZb_->setData(ii, tmpDeps);
-          Observations_ tmpObs(yb_mean);
-          tmpObs += HZb_->getData(ii);
-          tmpObs.save("hofxm"+std::to_string(iteration)+"_"+std::to_string(ieig+1)+
-                        "_"+std::to_string(iens+1));
+          if (saveModulatedHofX_) {
+            Observations_ tmpObs(yb_mean);
+            tmpObs += HZb_->getData(ii);
+            tmpObs.save("hofxm"+std::to_string(iteration)+"_"+std::to_string(ieig+1)+
+                          "_"+std::to_string(iens+1));
+          }
           ii = ii + 1;
         }
       }
@@ -916,8 +931,10 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
           Departures_ tmpDep = tmpObs - yref;
           this->updateAssimilatedMask(tmpDep);
           HZb_->setData(ii, tmpDep);
-          tmpObs.save("hofxm"+std::to_string(iteration)+"_"+std::to_string(ieig+1)+
-                        "_"+std::to_string(iens+1));
+          if (saveModulatedHofX_) {
+            tmpObs.save("hofxm"+std::to_string(iteration)+"_"+std::to_string(ieig+1)+
+                          "_"+std::to_string(iens+1));
+          }
           ii = ii + 1;
         }
       }

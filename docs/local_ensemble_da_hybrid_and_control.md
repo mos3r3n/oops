@@ -96,3 +96,6 @@ local ensemble DA:
   a variable subset are stored for that subset only (unless modulated). N_s (or neig*N_s) extra
   H(x) evaluations per cycle.
 * Not available: stochastic GETKF, LETKF, cross validation, spatially varying alpha.
+* `driver.save modulated hofx: false` / `driver.save static hofx: false` (default true) skip
+  writing `hofxm<iter>_*` / `hofxs<iter>_*` to the obs spaces. Only for one-step runs; the
+  observer job of a split run must write them (checked).
