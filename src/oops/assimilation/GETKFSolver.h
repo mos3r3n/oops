@@ -239,6 +239,10 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
     if (this->doCrossValidation) {
       throw eckit::NotImplemented("local ensemble DA.hybrid with cross validation", Here());
     }
+    if (hybConf_.has("static members") == hybConf_.has("static perturbations")) {
+      throw eckit::BadValue("local ensemble DA.hybrid needs exactly one of `static members` "
+                            "(full states) or `static perturbations` (perturbation files)", Here());
+    }
   }
   Log::trace() << "DeterministicGETKF<MODEL, OBS>::create done" << std::endl;
 }
@@ -248,22 +252,41 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
 template <typename MODEL, typename OBS>
 void DeterministicGETKF<MODEL, OBS>::readStaticPerturbations() {
   util::Timer timer(classname(), "readStaticPerturbations");
-  // Static members are read like the background ensemble (e.g. "members from template"), with
-  // the same valid times as the background: set their dates to the background dates.
-  const StateSet_ xs(geometry_, hybConf_.getSubConfiguration("static members"));
-  if (xs.times() != this->xbmean_.times()) {
-    throw eckit::BadValue("local ensemble DA.hybrid.static members must have the same valid "
-                          "times as the background ensemble", Here());
+  if (hybConf_.has("static perturbations")) {
+    // Perturbation files (e.g. NMC differences f24 - f12) read as increments of the increment
+    // variables, with the same valid times as the background. For MPAS-JEDI, read them without
+    // the model-to-analysis conversion ("transform model to analysis: false").
+    staticPert_ = std::make_unique<IncrementSet_>(geometry_, this->incvars_,
+                                                  this->xbmean_.times(),
+                                                  hybConf_.getSubConfiguration(
+                                                      "static perturbations"));
+    nstatic_ = staticPert_->ens_size();
+    if (hybConf_.getBool("remove perturbation mean", true) && nstatic_ > 1) {
+      const IncrementSet_ pmean = staticPert_->ens_mean();
+      for (size_t js = 0; js < nstatic_; ++js) {
+        for (size_t it = 0; it < staticPert_->time_size(); ++it) {
+          (*staticPert_)(it, js) -= pmean(it, 0);
+        }
+      }
+    }
+  } else {
+    // Full states (e.g. "members from template"), with the same valid times as the background;
+    // their mean is removed, so only the anomalies enter B_s.
+    const StateSet_ xs(geometry_, hybConf_.getSubConfiguration("static members"));
+    if (xs.times() != this->xbmean_.times()) {
+      throw eckit::BadValue("local ensemble DA.hybrid.static members must have the same valid "
+                            "times as the background ensemble", Here());
+    }
+    nstatic_ = xs.ens_size();
+    const StateSet_ xsmean = xs.ens_mean();
+    std::vector<int> members(nstatic_);
+    std::iota(members.begin(), members.end(), 0);
+    staticPert_ = std::make_unique<IncrementSet_>(xs, xsmean, this->incvars_, members);
   }
-  nstatic_ = xs.ens_size();
   if (nstatic_ < 2) {
     throw eckit::BadValue("local ensemble DA.hybrid needs at least 2 static members", Here());
   }
   nstaticCols_ = modulateStatic_ ? neig_ * nstatic_ : nstatic_;
-  const StateSet_ xsmean = xs.ens_mean();
-  std::vector<int> members(nstatic_);
-  std::iota(members.begin(), members.end(), 0);
-  staticPert_ = std::make_unique<IncrementSet_>(xs, xsmean, this->incvars_, members);
   Log::info() << "DeterministicGETKF hybrid: " << nstatic_ << " static members, "
               << nstaticCols_ << " static columns" << std::endl;
 }

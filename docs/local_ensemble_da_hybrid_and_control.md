@@ -45,7 +45,13 @@ local ensemble DA:
   fortran ETKF: false              # required (Fortran core assumes neig*nens columns)
   vertical localization: {...}
   hybrid:
-    static members:                # read like `background`; dates = background dates
+    static members:                # EITHER full states, read like `background`; dates = background
+                                   # dates; their mean is removed
+    # static perturbations:        # OR perturbation files (e.g. NMC f24 - f12) read as increments;
+    #   members from template:     # MPAS-JEDI: stream name: ensemble (nearest time) and
+    #     template: {date: ..., filename: ..., stream name: ensemble,
+    #                transform model to analysis: false}
+    # remove perturbation mean: true
       members from template:
         template: {...}
         pattern: "%mem%"
