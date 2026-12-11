@@ -159,6 +159,8 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   bool hybridActive_ = false;                 ///< augmented ensemble in use (prior update)
   eckit::LocalConfiguration hybConf_;         ///< "local ensemble DA.hybrid"
   bool modulateStatic_ = false;               ///< apply vertical modulation to static members
+  std::unique_ptr<VerticalLocEV_> vertlocStatic_;  ///< own vertical localization (optional)
+  size_t neigStatic_ = 0;                     ///< eigenvectors used for the static members
   size_t nstatic_ = 0;                        ///< number of static members N_s
   size_t nstaticCols_ = 0;                    ///< static columns (N_s, or neig*N_s if modulated)
   double hybWeight_ = 1.0;                    ///< alpha: weight of the dynamic covariance
@@ -193,6 +195,8 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   /// if "modulate static members"
   Eigen::MatrixXd staticLocal(const IncrementSet_ & bkg, const GeometryIterator_ & i,
                               size_t itime) const;
+  /// Hybrid: vertical localization used to modulate the static members
+  const VerticalLocEV_ & staticVertLoc() const {return vertlocStatic_ ? *vertlocStatic_ : vertloc_;}
   /// Hybrid: static anomaly \p js on the increment variables (zero where no static field)
   void staticIncrement(size_t js, Increment4D_ & dx) const;
   /// Copy the fields \p vars of \p src into \p dst (same geometry, interior points)
@@ -279,6 +283,20 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
     hybrid_ = true;
     hybConf_ = localEnsConfig.getSubConfiguration("hybrid");
     modulateStatic_ = hybConf_.getBool("modulate static members", false);
+    // optional vertical localization for the static members (e.g. broader and with fewer
+    // eigenvectors than the ensemble's); implies modulation of the static members
+    if (hybConf_.has("static vertical localization")) {
+      modulateStatic_ = true;
+      vertlocStatic_ = std::make_unique<VerticalLocEV_>(
+          hybConf_.getSubConfiguration("static vertical localization"), xbmean[0], incvars);
+    }
+    neigStatic_ = vertlocStatic_ ? vertlocStatic_->neig() : neig_;
+    if (modulateStatic_) {
+      Log::info() << "DeterministicGETKF hybrid: static members modulated with " << neigStatic_
+                  << " vertical eigenvectors ("
+                  << (vertlocStatic_ ? "static vertical localization" : "ensemble's") << ")"
+                  << std::endl;
+    }
     hybWeight_ = hybConf_.getDouble("weight", 0.5);
     if (hybWeight_ < 0.0 || hybWeight_ > 1.0) {
       throw eckit::BadValue("local ensemble DA.hybrid.weight must be in [0, 1]", Here());
@@ -384,7 +402,7 @@ void DeterministicGETKF<MODEL, OBS>::readStaticPerturbations() {
   if (nstatic_ < 2) {
     throw eckit::BadValue("local ensemble DA.hybrid needs at least 2 static members", Here());
   }
-  nstaticCols_ = modulateStatic_ ? neig_ * nstatic_ : nstatic_;
+  nstaticCols_ = modulateStatic_ ? neigStatic_ * nstatic_ : nstatic_;
   Log::info() << "DeterministicGETKF hybrid: " << nstatic_ << " static members, "
               << nstaticCols_ << " static columns" << std::endl;
 }
@@ -409,7 +427,7 @@ template <typename MODEL, typename OBS>
 Eigen::MatrixXd DeterministicGETKF<MODEL, OBS>::staticLocal(const IncrementSet_ & bkg,
                                                             const GeometryIterator_ & i,
                                                             size_t itime) const {
-  if (modulateStatic_) return vertloc_.modulateIncrement(*staticPert_, i, itime);
+  if (modulateStatic_) return staticVertLoc().modulateIncrement(*staticPert_, i, itime);
   Eigen::MatrixXd Xs;
   if (!staticSubset_) {
     staticPert_->packEigen(Xs, i, itime);
@@ -449,7 +467,7 @@ void DeterministicGETKF<MODEL, OBS>::computeStaticHofX(size_t iteration,
   readStaticPerturbations();
   HXs_ = std::make_unique<DeparturesEnsemble_>(this->obspaces_, nstaticCols_);
   const std::vector<util::DateTime> times = this->xbmean_.times();
-  std::vector<int> evMembers(neig_);
+  std::vector<int> evMembers(neigStatic_);
   std::iota(evMembers.begin(), evMembers.end(), 0);
   IncrementSet_ Ztmp(geometry_, this->incvars_, times, this->xbmean_.commTime(), evMembers);
   Departures_ tmpDep(this->obspaces_);
@@ -459,8 +477,8 @@ void DeterministicGETKF<MODEL, OBS>::computeStaticHofX(size_t iteration,
                 << std::endl;
     Increment4D_ dx(geometry_, this->incvars_, times);
     staticIncrement(js, dx);
-    const size_t ncol = modulateStatic_ ? neig_ : 1;
-    if (modulateStatic_) vertloc_.modulateIncrement(dx, Ztmp);
+    const size_t ncol = modulateStatic_ ? neigStatic_ : 1;
+    if (modulateStatic_) staticVertLoc().modulateIncrement(dx, Ztmp);
     for (size_t ieig = 0; ieig < ncol; ++ieig) {
       if (modulateStatic_) {
         for (size_t it = 0; it < times.size(); ++it) dx[it] = Ztmp(it, ieig);
@@ -486,7 +504,7 @@ void DeterministicGETKF<MODEL, OBS>::readStaticHofX(size_t iteration,
   readStaticPerturbations();
   HXs_ = std::make_unique<DeparturesEnsemble_>(this->obspaces_, nstaticCols_);
   Observations_ ytmp(yref);
-  const size_t ncol = modulateStatic_ ? neig_ : 1;
+  const size_t ncol = modulateStatic_ ? neigStatic_ : 1;
   size_t ii = 0;
   for (size_t js = 0; js < nstatic_; ++js) {
     for (size_t ieig = 0; ieig < ncol; ++ieig) {

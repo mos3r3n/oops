@@ -70,6 +70,10 @@ local ensemble DA:
     # weight obs spaces: [...]     # obs spaces for adaptive alpha (default: all, radar included)
     perturbation update: ensemble  # or hybrid
     modulate static members: false # true: vertical modulation also for the static anomalies
+    # static vertical localization:  # optional, own vertical localization for the static
+    #   lengthscale: 30               # anomalies (implies modulation); same options as
+    #   lengthscale units: levels     # `vertical localization`; a broader lengthscale and a
+    #   fraction of retained variance: 0.8   # lower fraction give few eigenvectors
 ```
 
 * H of the static anomalies: nonlinear `H(xbmean + X_s,j) - H(xbmean)`, or the linearized H when
@@ -83,7 +87,8 @@ local ensemble DA:
   estimates); RTPP/RTPS act on the dynamic members after the update.
 * Localization: horizontal localization is the observation-space (R) localization of each obs
   space and applies to both parts alike. Vertically, the static anomalies are not localized
-  unless `modulate static members: true`.
+  unless `modulate static members: true` (ensemble's eigenvectors) or `static vertical
+  localization` is given (own eigenvectors, typically few: N_s x neig_s static columns).
 * Cost: with `perturbation update: ensemble` the mean weights are a Cholesky solve in the smaller
   of ensemble space (neig*k + N_s) and local observation space, and the member weights are the
   plain GETKF eigenproblem (neig*k). With `hybrid` the eigenproblem has size neig*k + N_s.
