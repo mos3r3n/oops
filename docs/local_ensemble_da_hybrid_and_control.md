@@ -102,3 +102,5 @@ local ensemble DA:
 * `weight` >= 1 switches the static part off (plain GETKF: no static files read, no static
   H(x)); `keep static part at weight 1: true` runs the hybrid code path at weight 1 anyway,
   e.g. to check it reproduces the GETKF. `weight` <= 0 is an error.
+* `minimum weight` (default 0.1, in (0, 1)): lower bound of alpha. `weight` below it is an
+  error; a smaller prior read from `weight file`, and the adaptive estimate, are raised to it.

@@ -673,7 +673,20 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridCoefficients() {
     comm.broadcast(buf, 0);
     prior = buf[0];
   }
-  hybWeight_ = std::min(1.0, std::max(0.0, prior));
+  // lower bound of alpha (prior from the weight file and the adaptive estimate), so that the
+  // ensemble covariance is never discarded
+  const double wmin = hybConf_.getDouble("minimum weight", 0.1);
+  if (!(wmin > 0.0 && wmin < 1.0)) {
+    throw eckit::BadValue("local ensemble DA.hybrid.minimum weight must be in (0, 1)", Here());
+  }
+  if (hybConf_.getDouble("weight", 0.5) < wmin) {
+    throw eckit::BadValue("local ensemble DA.hybrid.weight is below `minimum weight`", Here());
+  }
+  if (prior < wmin) {
+    Log::info() << "DeterministicGETKF hybrid: weight " << prior << " from " << wfile
+                << " raised to the minimum weight " << wmin << std::endl;
+  }
+  hybWeight_ = std::min(1.0, std::max(wmin, prior));
   if (hybConf_.getBool("adaptive weight", false)) {
     const double sd = hybConf_.getDouble("weight sd", 0.1);
     const double v = sd * sd;
@@ -692,12 +705,12 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridCoefficients() {
       u -= t;                                        // 1/theta - d2/theta^2
       return -0.5 * dsum(useAl, dl, u) - (al - prior) / v;
     };
-    if (score(0.0) <= 0.0) {
-      hybWeight_ = 0.0;
+    if (score(wmin) <= 0.0) {
+      hybWeight_ = wmin;
     } else if (score(1.0) >= 0.0) {
       hybWeight_ = 1.0;
     } else {
-      double lo = 0.0, hi = 1.0;
+      double lo = wmin, hi = 1.0;
       for (size_t iter = 0; iter < 50; ++iter) {
         const double mid = 0.5 * (lo + hi);
         if (score(mid) > 0.0) {
