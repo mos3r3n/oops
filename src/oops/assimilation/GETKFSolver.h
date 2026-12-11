@@ -447,10 +447,32 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridCoefficients() {
   ss2.mask(valid);
   Departures_ ones(this->obspaces_);
   ones.ones();
-  const double sumd2 = d2.dot_product_with(ones);
-  const double sumso2 = so2.dot_product_with(ones);
-  const double sumss2 = ss2.dot_product_with(ones);
-  const double sumse2 = se2.dot_product_with(ones);
+  // Obs spaces used for the estimates: "estimation obs spaces" if given, else those with static
+  // variance (e.g. radar reflectivity is left out when its static perturbations are zero, since
+  // its innovations carry no information on B_s and would bias f_s and alpha).
+  const std::vector<std::string> estNames =
+      hybConf_.getStringVector("estimation obs spaces", std::vector<std::string>());
+  std::vector<bool> use(this->obspaces_.size(), true);
+  for (size_t jj = 0; jj < this->obspaces_.size(); ++jj) {
+    const std::string name = this->obspaces_[jj].obsname();
+    const double ssj = ss2[jj].dot_product_with(ones[jj]);   // global, same on all tasks
+    use[jj] = estNames.empty() ? (ssj > 0.0)
+                               : (std::find(estNames.begin(), estNames.end(), name) !=
+                                  estNames.end());
+    Log::info() << "DeterministicGETKF hybrid: obs space " << name << " sum HBsH' = " << ssj
+                << (use[jj] ? " (used for f_s, alpha)" : " (not used for f_s, alpha)") << std::endl;
+  }
+  auto dsum = [&](const Departures_ & aa, const Departures_ & bb) {
+    double sum = 0.0;
+    for (size_t jj = 0; jj < this->obspaces_.size(); ++jj) {
+      if (use[jj]) sum += aa[jj].dot_product_with(bb[jj]);
+    }
+    return sum;
+  };
+  const double sumd2 = dsum(d2, ones);
+  const double sumso2 = dsum(so2, ones);
+  const double sumss2 = dsum(ss2, ones);
+  const double sumse2 = dsum(se2, ones);
 
   // f_s: scaling of the static covariance. "scaling" > 0: that value; < 0: estimated so that
   // the static covariance alone matches the innovation variance (DART hyb_scaling < 0).
@@ -498,7 +520,7 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridCoefficients() {
       t *= ith;                                      // d2/theta^2
       Departures_ u(ith);
       u -= t;                                        // 1/theta - d2/theta^2
-      return -0.5 * dl.dot_product_with(u) - (al - prior) / v;
+      return -0.5 * dsum(dl, u) - (al - prior) / v;
     };
     if (score(0.0) <= 0.0) {
       hybWeight_ = 0.0;
