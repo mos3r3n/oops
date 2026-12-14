@@ -133,6 +133,10 @@ class LocalEnsembleSolver {
       throw eckit::NotImplemented("`local ensemble DA.hybrid` (static ensemble) is only "
                                   "implemented for the deterministic GETKF", Here());
     }
+    if (sdlRequested_) {
+      throw eckit::NotImplemented("`local ensemble DA.scale dependent localization` is only "
+                                  "implemented for the deterministic GETKF", Here());
+    }
   }
 
   /// update background ensemble \p bg to analysis ensemble \p an at a grid point location \p i
@@ -269,6 +273,8 @@ class LocalEnsembleSolver {
   bool useControl_;
   /// "local ensemble DA.hybrid" present (static ensemble hybrid covariance)
   bool hybridRequested_;
+  /// "local ensemble DA.scale dependent localization" present
+  bool sdlRequested_;
 };
 
 // -----------------------------------------------------------------------------
@@ -294,6 +300,7 @@ LocalEnsembleSolver<MODEL, OBS>::LocalEnsembleSolver(ObsSpaces_ & obspaces,
   useLinearObserver_ = config.getBool("local ensemble DA.use linear observer", false);
   useControl_ = config.getBool("driver.use control member", false);
   hybridRequested_ = config.has("local ensemble DA.hybrid");
+  sdlRequested_ = config.has("local ensemble DA.scale dependent localization");
   if (config.has("local ensemble DA.unperturbed obs ensemble member index")) {
     unperturbedIdx_ = config.getInt("local ensemble DA.unperturbed obs ensemble member index");
     if (unperturbedIdx_ < 0 || unperturbedIdx_ >= static_cast<int>(nens)) {
