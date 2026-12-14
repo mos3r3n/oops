@@ -140,6 +140,10 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
       this->checkFiniteDepartures(HXs_->getData(js), "static H(x) perturbations, column " +
                                   std::to_string(js + 1));
     }
+    for (size_t js = 0; HXsRaw_ && js < nstatic_; ++js) {
+      this->checkFiniteDepartures(HXsRaw_->getData(js), "raw static H(x) perturbations, member "
+                                  + std::to_string(js + 1));
+    }
     for (size_t b = 0; b < HZband_.size(); ++b) {
       for (size_t jc = 0; jc < HZband_[b]->size(); ++jc) {
         this->checkFiniteDepartures(HZband_[b]->getData(jc), "band " + bandNames_[b] +
@@ -194,6 +198,9 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   Variables staticVars_;                      ///< variables with static perturbations
   std::unique_ptr<IncrementSet_> staticPert_;  ///< static anomalies (unscaled)
   std::unique_ptr<DeparturesEnsemble_> HXs_;   ///< static anomalies in obs space (unscaled)
+  bool estimateFromMembers_ = true;           ///< f_s/alpha from raw members ("members")
+  bool rawStaticHofX_ = false;                ///< H of the unmodulated static anomalies needed
+  std::unique_ptr<DeparturesEnsemble_> HXsRaw_;  ///< unmodulated static anomalies in obs space
 
   // ---- scale-dependent localization (scale bands, sum form) ----
   bool sdl_ = false;                          ///< "local ensemble DA.scale dependent localization"
@@ -389,6 +396,23 @@ AugmentedLocalEnsembleSolver<MODEL, OBS>::AugmentedLocalEnsembleSolver(
                             "`hybrid`", Here());
     }
     pertUpdateHybrid_ = (pupd == "hybrid");
+    // Variances for the estimation of f_s and alpha: "members" (default) from the raw member
+    // perturbations of both parts, H(x_j) - mean and H(xbmean + x_s) - H(xbmean), independent
+    // of the vertical localization; "update" from the columns the update uses (modulated).
+    const std::string vbasis = hybConf_.getString("estimation variances", "members");
+    if (vbasis != "update" && vbasis != "members") {
+      throw eckit::BadValue("local ensemble DA.hybrid.estimation variances must be members or "
+                            "update", Here());
+    }
+    estimateFromMembers_ = (vbasis == "members");
+    const bool estimating = hybConf_.getBool("adaptive weight", false) ||
+                            hybConf_.getDouble("scaling", 1.0) < 0.0;
+    // modulated static members: their raw H(x) costs one more H(x) per static member, only
+    // when f_s or alpha is estimated
+    rawStaticHofX_ = estimateFromMembers_ && modulateStatic_ && estimating;
+    Log::info() << "Hybrid: f_s/alpha estimation variances from the "
+                << (estimateFromMembers_ ? "raw members" : "update columns")
+                << (rawStaticHofX_ ? " (raw static H(x) computed)" : "") << std::endl;
     // Separate observation localization for the static part ("static obs localizations" in
     // each observer; default: the same as "obs localizations"):
     //  Z: attenuation of the obs-space perturbations by each part's weights (Kotsuki et al.
@@ -660,6 +684,7 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::computeStaticHofX(size_t iteratio
   util::Timer timer(classname(), "computeStaticHofX");
   readStaticPerturbations();
   HXs_ = std::make_unique<DeparturesEnsemble_>(this->obspaces_, nstaticCols_);
+  if (rawStaticHofX_) HXsRaw_ = std::make_unique<DeparturesEnsemble_>(this->obspaces_, nstatic_);
   const std::vector<util::DateTime> times = this->xbmean_.times();
   std::vector<int> evMembers(neigStatic_);
   std::iota(evMembers.begin(), evMembers.end(), 0);
@@ -671,6 +696,17 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::computeStaticHofX(size_t iteratio
                 << std::endl;
     Increment4D_ dx(this->geometry_, this->incvars_, times);
     staticIncrement(js, dx);
+    if (rawStaticHofX_) {
+      // unmodulated anomaly, for the estimation of f_s and alpha
+      observe(dx, tmpDep);
+      this->updateAssimilatedMask(tmpDep);
+      HXsRaw_->setData(js, tmpDep);
+      if (saveStaticHofX_) {
+        Observations_ tmpObs(yref);
+        tmpObs += tmpDep;
+        tmpObs.save("hofxsr" + std::to_string(iteration) + "_" + std::to_string(js+1));
+      }
+    }
     const size_t ncol = modulateStatic_ ? neigStatic_ : 1;
     if (modulateStatic_) staticVertLoc().modulateIncrement(dx, Ztmp);
     for (size_t ieig = 0; ieig < ncol; ++ieig) {
@@ -710,6 +746,15 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::readStaticHofX(size_t iteration,
       this->updateAssimilatedMask(tmpDep);
       HXs_->setData(ii, tmpDep);
       ++ii;
+    }
+  }
+  if (rawStaticHofX_) {
+    HXsRaw_ = std::make_unique<DeparturesEnsemble_>(this->obspaces_, nstatic_);
+    for (size_t js = 0; js < nstatic_; ++js) {
+      ytmp.read("hofxsr" + std::to_string(iteration) + "_" + std::to_string(js+1));
+      Departures_ tmpDep = ytmp - yref;
+      this->updateAssimilatedMask(tmpDep);
+      HXsRaw_->setData(js, tmpDep);
     }
   }
 }
@@ -845,19 +890,13 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::computeHybridCoefficients() {
   d2 *= this->omb_;
   Departures_ so2(this->R_->inverseVariance());     // obs error variance
   so2.invert();
-  // Variances of H(x) for both parts on the same basis. "update" (default): the columns the
-  // update uses, i.e. the vertically modulated ensemble HZb (and the static columns, modulated
-  // if the static part is), so the estimates match the covariance actually applied, including
-  // the effect of the vertical localization on each obs; "members": raw member perturbations
-  // Yb for the ensemble (the static part still from its columns as used).
-  const std::string vbasis = hybConf_.getString("estimation variances", "update");
-  if (vbasis != "update" && vbasis != "members") {
-    throw eckit::BadValue("local ensemble DA.hybrid.estimation variances must be update or "
-                          "members", Here());
-  }
+  // Variances of H(x) for both parts on the same basis. "members" (default): the raw member
+  // perturbations of both parts (Yb; the unmodulated static anomalies), so the estimates do not
+  // depend on the vertical localizations; "update": the columns the update uses (the modulated
+  // HZb and the static columns as used), including the vertical localization's effect.
   Departures_ se2(this->obspaces_);                 // dynamic ensemble variance of H(x)
   se2.zero();
-  if (vbasis == "update") {
+  if (!estimateFromMembers_) {
     for (size_t ii = 0; ii < nanal_; ++ii) {
       Departures_ tmp = HZb_->getData(ii);
       tmp *= HZb_->getData(ii);
@@ -874,13 +913,19 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::computeHybridCoefficients() {
   se2 *= this->inflopt_.getDouble("mult", 1.0) / (nens_ - 1.0);
   Departures_ ss2(this->obspaces_);                 // static variance of H(x) (unscaled)
   ss2.zero();
-  for (size_t js = 0; js < nstaticCols_; ++js) {
-    Departures_ tmp = HXs_->getData(js);
-    tmp *= HXs_->getData(js);
+  // raw static anomalies when the static part is modulated (else HXs_ is already raw)
+  const DeparturesEnsemble_ & HXest = HXsRaw_ ? *HXsRaw_ : *HXs_;
+  if (estimateFromMembers_ && modulateStatic_ && !HXsRaw_) {
+    Log::info() << "Hybrid: f_s and alpha fixed; the logged static variances are those of the "
+                << "modulated static columns" << std::endl;
+  }
+  for (size_t js = 0; js < HXest.size(); ++js) {
+    Departures_ tmp = HXest.getData(js);
+    tmp *= HXest.getData(js);
     ss2 += tmp;
   }
-  // (k-1)/(N_s-1) so that sum over the columns matches B_s also with modulation, whose
-  // columns are normalised like the dynamic modulated ensemble (sum over eigenvectors)
+  // 1/(N_s-1): raw anomalies, or the modulated columns summed over the eigenvectors (normalised
+  // like the dynamic modulated ensemble)
   ss2 *= 1.0 / (nstatic_ - 1.0);
   // common mask: an observation enters only if all four quantities are valid
   Departures_ valid(d2);
@@ -1369,6 +1414,13 @@ Observations<OBS> AugmentedLocalEnsembleSolver<MODEL, OBS>::computeHofX(const St
       tmpDeps = HXs_->getData(js);
       this->applyAssimilatedMask(tmpDeps);
       HXs_->setData(js, tmpDeps);
+    }
+  }
+  if (HXsRaw_) {
+    for (size_t js = 0; js < nstatic_; ++js) {
+      tmpDeps = HXsRaw_->getData(js);
+      this->applyAssimilatedMask(tmpDeps);
+      HXsRaw_->setData(js, tmpDeps);
     }
   }
   if (sdlNow) {
