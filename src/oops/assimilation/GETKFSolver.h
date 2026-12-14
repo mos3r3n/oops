@@ -45,6 +45,7 @@
 #include "oops/interface/ObsDataVector.h"
 #include "oops/util/ConfigFunctions.h"
 #include "oops/util/Logger.h"
+#include "oops/util/missingValues.h"
 #include "oops/util/printRunStats.h"
 #include "oops/util/Timer.h"
 
@@ -72,6 +73,17 @@ namespace oops {
  * gain, so their spread is reduced as P_e implies while the mean uses the hybrid gain; "hybrid"
  * applies the hybrid reduced gain to the members too (more spread reduction when f_s B_s > P_e).
  * 3D (single valid time) only.
+ *
+ * Optional scale-dependent localization ("local ensemble DA.scale dependent localization"): the
+ * member perturbations are split into scale bands, X = X_1 + ... + X_{B-1} + X_res, where the
+ * bands 1..B-1 are given as filtered members (e.g. large and medium scales) and the residual
+ * (smallest scales) is what remains. Each band has its own vertical localization (modulation)
+ * and its own observation localization rho_b, and the modulated columns of all bands are summed
+ * (Buehner and Shlyaeva 2015 form, with cross-scale covariances):
+ *   z_jk = sum_b E_bk o x_bj   (model space, analysis point),   y_jk(o) = sum_b a_b(o) H(E_bk o x_bj)
+ * with a_b = rho_b ("localization method: Z", R unlocalized; Kotsuki et al. 2022) or
+ * a_b = sqrt(rho_b / rho_max), R localized with rho_max = max_b rho_b ("R"; identical
+ * localizations then reproduce the plain GETKF). The number of columns stays neig*k.
  */
 template <typename MODEL, typename OBS>
 class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
@@ -131,6 +143,12 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
       this->checkFiniteDepartures(HXs_->getData(js), "static H(x) perturbations, column " +
                                   std::to_string(js + 1));
     }
+    for (size_t b = 0; b < HZband_.size(); ++b) {
+      for (size_t jc = 0; jc < HZband_[b]->size(); ++jc) {
+        this->checkFiniteDepartures(HZband_[b]->getData(jc), "band " + bandNames_[b] +
+                                    " H(x) perturbations, column " + std::to_string(jc + 1));
+      }
+    }
   }
 
   /// Whole local update. With "hybrid.static localization method" the static and ensemble
@@ -182,6 +200,19 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   std::unique_ptr<IncrementSet_> staticPert_;  ///< static anomalies (unscaled)
   std::unique_ptr<DeparturesEnsemble_> HXs_;   ///< static anomalies in obs space (unscaled)
 
+  // ---- scale-dependent localization (scale bands, sum form) ----
+  bool sdl_ = false;                          ///< "local ensemble DA.scale dependent localization"
+  bool sdlActive_ = false;                    ///< band H(x) available (prior update)
+  std::string sdlMethod_ = "Z";               ///< "Z" or "R"
+  std::vector<eckit::LocalConfiguration> bandConfs_;  ///< "bands" (residual not listed)
+  std::vector<std::string> bandNames_;
+  std::vector<std::unique_ptr<VerticalLocEV_>> bandVertloc_;  ///< null: the ensemble's
+  std::vector<size_t> bandNeig_;              ///< eigenvectors of each band (<= neig_)
+  std::vector<std::unique_ptr<IncrementSet_>> bandPert_;     ///< band anomalies (increment vars)
+  std::vector<std::unique_ptr<DeparturesEnsemble_>> HZband_;  ///< modulated band H(x) perts.
+  std::vector<std::unique_ptr<ObsLocalizations_>> bandObsloc_;  ///< per band
+  std::vector<std::vector<bool>> bandUsed_;   ///< [band][obs space]: band seen by the obs space
+
  private:
   /// Hybrid: read the static members and form their anomalies X_s (ensemble geometry)
   void readStaticPerturbations();
@@ -211,6 +242,23 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   /// 0 where \p w has none; \p nmatched / \p nw: weights of \p w inside the support / in all
   Eigen::VectorXd alignLocalization(const Departures_ & w, const Departures_ & support,
                                     size_t & nmatched, size_t & nw) const;
+  /// SDL: read the band members/perturbations (anomalies about the band mean)
+  void readBands();
+  /// SDL: observe the modulated bands of member \p iens with \p observe(dz, out) and subtract
+  /// the bands from \p dx (which becomes the residual); fills HZband_
+  template <typename OBSERVE>
+  void observeBands(size_t iteration, size_t iens, Increment4D_ & dx,
+                    const Observations_ & yref, OBSERVE observe);
+  void readBandHofX(size_t iteration, const Observations_ & yref);
+  /// SDL: local update at grid point \p i
+  void sdlUpdate(const IncrementSet_ & bkg_pert, IncrementSet_ & ana_pert,
+                 const GeometryIterator_ & i);
+  /// SDL: summed modulated columns at grid point \p i (model space)
+  Eigen::MatrixXd sdlLocalColumns(const IncrementSet_ & bkg, const GeometryIterator_ & i,
+                                  size_t itime) const;
+  const VerticalLocEV_ & bandVertLoc(size_t b) const {
+    return bandVertloc_[b] ? *bandVertloc_[b] : vertloc_;
+  }
   /// Hybrid: vertical localization used to modulate the static members
   const VerticalLocEV_ & staticVertLoc() const {return vertlocStatic_ ? *vertlocStatic_ : vertloc_;}
   /// Hybrid: static anomaly \p js on the increment variables (zero where no static field)
@@ -372,6 +420,71 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
       throw eckit::BadValue("local ensemble DA.hybrid.static localization method must be Z or R",
                             Here());
     }
+  }
+  if (localEnsConfig.has("scale dependent localization")) {
+    const eckit::LocalConfiguration sc = localEnsConfig.getSubConfiguration(
+                                           "scale dependent localization");
+    if (hybrid_) {
+      throw eckit::NotImplemented("scale dependent localization together with hybrid", Here());
+    }
+    if (fortranETKF_) {
+      throw eckit::BadValue("scale dependent localization requires `fortran ETKF: false`", Here());
+    }
+    if (this->doCrossValidation) {
+      throw eckit::NotImplemented("scale dependent localization with cross validation", Here());
+    }
+    if (this->useNergerRegulation()) {
+      throw eckit::NotImplemented("scale dependent localization with Nerger regulation", Here());
+    }
+    if (xbmean.times().size() != 1) {
+      throw eckit::NotImplemented("scale dependent localization is for 3D (one valid time) only",
+                                  Here());
+    }
+    sdlMethod_ = sc.getString("localization method", "Z");
+    if (sdlMethod_ != "Z" && sdlMethod_ != "R") {
+      throw eckit::BadValue("scale dependent localization.localization method must be Z or R",
+                            Here());
+    }
+    bandConfs_ = sc.getSubConfigurations("bands");
+    if (bandConfs_.empty()) {
+      throw eckit::BadValue("scale dependent localization needs at least one entry in `bands` "
+                            "(the residual, smallest scales, is not listed)", Here());
+    }
+    for (const eckit::LocalConfiguration & bc : bandConfs_) {
+      const std::string name = bc.getString("name");
+      if (name == "residual" ||
+          std::find(bandNames_.begin(), bandNames_.end(), name) != bandNames_.end()) {
+        throw eckit::BadValue("scale dependent localization: band name `" + name +
+                              "` is reserved or repeated", Here());
+      }
+      if (bc.has("members") == bc.has("perturbations")) {
+        throw eckit::BadValue("scale dependent localization: band `" + name + "` needs exactly "
+                              "one of `members` (filtered states) or `perturbations`", Here());
+      }
+      bandNames_.push_back(name);
+      if (bc.has("vertical localization")) {
+        bandVertloc_.push_back(std::make_unique<VerticalLocEV_>(
+            bc.getSubConfiguration("vertical localization"), xbmean[0], incvars));
+      } else {
+        bandVertloc_.push_back(nullptr);
+      }
+      bandNeig_.push_back(bandVertloc_.back() ? bandVertloc_.back()->neig() : neig_);
+      if (bandNeig_.back() > neig_) {
+        throw eckit::BadValue("scale dependent localization: band `" + name + "` has " +
+                              std::to_string(bandNeig_.back()) + " vertical eigenvectors, more "
+                              "than the residual's " + std::to_string(neig_) + " (the columns "
+                              "are paired by eigenvector; give the band a broader vertical "
+                              "localization or keep more eigenvectors for the residual)", Here());
+      }
+      Log::info() << "DeterministicGETKF scale dependent localization: band " << name << ", "
+                  << bandNeig_.back() << " vertical eigenvectors ("
+                  << (bandVertloc_.back() ? "own" : "ensemble's") << " vertical localization)"
+                  << std::endl;
+    }
+    Log::info() << "DeterministicGETKF scale dependent localization: residual band, " << neig_
+                << " vertical eigenvectors; method " << sdlMethod_ << "; " << nanal_
+                << " summed columns" << std::endl;
+    sdl_ = true;
   }
   Log::trace() << "DeterministicGETKF<MODEL, OBS>::create done" << std::endl;
 }
@@ -566,6 +679,124 @@ void DeterministicGETKF<MODEL, OBS>::readStaticHofX(size_t iteration,
       this->updateAssimilatedMask(tmpDep);
       HXs_->setData(ii, tmpDep);
       ++ii;
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void DeterministicGETKF<MODEL, OBS>::readBands() {
+  util::Timer timer(classname(), "readBands");
+  bandPert_.clear();
+  std::vector<int> members(nens_);
+  std::iota(members.begin(), members.end(), 0);
+  for (size_t b = 0; b < bandConfs_.size(); ++b) {
+    const eckit::LocalConfiguration & bc = bandConfs_[b];
+    // band variables (default: all increment variables); the others are zero in the band, i.e.
+    // entirely in the residual (e.g. hydrometeors, reflectivity)
+    const Variables bvars = bc.has("variables") ? Variables(bc, "variables") : this->incvars_;
+    for (const std::string & var : bvars.variables()) {
+      if (!this->incvars_.has(var)) {
+        throw eckit::BadValue("scale dependent localization: band variable " + var +
+                              " is not an increment variable", Here());
+      }
+    }
+    std::unique_ptr<IncrementSet_> pin;
+    if (bc.has("members")) {
+      // filtered full states, member j matching background member j; anomalies about their mean
+      const StateSet_ xs(geometry_, bc.getSubConfiguration("members"));
+      if (xs.times() != this->xbmean_.times()) {
+        throw eckit::BadValue("scale dependent localization: band " + bandNames_[b] +
+                              " members must have the background valid time", Here());
+      }
+      if (xs.ens_size() != nens_) {
+        throw eckit::BadValue("scale dependent localization: band " + bandNames_[b] + " has " +
+                              std::to_string(xs.ens_size()) + " members, the ensemble " +
+                              std::to_string(nens_), Here());
+      }
+      const StateSet_ xsmean = xs.ens_mean();
+      pin = std::make_unique<IncrementSet_>(xs, xsmean, bvars, members);
+    } else {
+      // filtered perturbation files (read without the model-to-analysis conversion)
+      pin = std::make_unique<IncrementSet_>(geometry_, bvars, this->xbmean_.times(),
+                                            bc.getSubConfiguration("perturbations"));
+      if (pin->ens_size() != nens_) {
+        throw eckit::BadValue("scale dependent localization: band " + bandNames_[b] + " has " +
+                              std::to_string(pin->ens_size()) + " perturbations, the ensemble " +
+                              std::to_string(nens_), Here());
+      }
+      if (bc.getBool("remove perturbation mean", true) && nens_ > 1) {
+        const IncrementSet_ pmean = pin->ens_mean();
+        for (size_t j = 0; j < nens_; ++j) {
+          for (size_t it = 0; it < pin->time_size(); ++it) (*pin)(it, j) -= pmean(it, 0);
+        }
+      }
+    }
+    // full increment layout (needed for the modulation and the residual)
+    auto full = std::make_unique<IncrementSet_>(geometry_, this->incvars_, this->xbmean_.times(),
+                                                this->xbmean_.commTime(), members);
+    full->zero();
+    for (size_t j = 0; j < nens_; ++j) {
+      for (size_t it = 0; it < pin->time_size(); ++it) {
+        copyVariables((*pin)(it, j), (*full)(it, j), bvars);
+      }
+    }
+    bandPert_.push_back(std::move(full));
+    Log::info() << "DeterministicGETKF scale dependent localization: band " << bandNames_[b]
+                << " read for " << bvars << std::endl;
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+template <typename OBSERVE>
+void DeterministicGETKF<MODEL, OBS>::observeBands(size_t iteration, size_t iens,
+                                                  Increment4D_ & dx, const Observations_ & yref,
+                                                  OBSERVE observe) {
+  const std::vector<util::DateTime> times = this->xbmean_.times();
+  Departures_ tmpDep(this->obspaces_);
+  for (size_t b = 0; b < bandPert_.size(); ++b) {
+    Increment4D_ db(geometry_, this->incvars_, times);
+    for (size_t it = 0; it < times.size(); ++it) db[it] = (*bandPert_[b])(it, iens);
+    std::vector<int> evMembers(bandNeig_[b]);
+    std::iota(evMembers.begin(), evMembers.end(), 0);
+    IncrementSet_ Zb(geometry_, this->incvars_, times, this->xbmean_.commTime(), evMembers);
+    bandVertLoc(b).modulateIncrement(db, Zb);
+    for (size_t ieig = 0; ieig < bandNeig_[b]; ++ieig) {
+      Increment4D_ z(geometry_, this->incvars_, times);
+      for (size_t it = 0; it < times.size(); ++it) z[it] = Zb(it, ieig);
+      observe(z, tmpDep);
+      this->updateAssimilatedMask(tmpDep);
+      HZband_[b]->setData(iens * bandNeig_[b] + ieig, tmpDep);
+      if (saveModulatedHofX_) {
+        Observations_ tmpObs(yref);
+        tmpObs += tmpDep;
+        tmpObs.save("hofxmb" + std::to_string(iteration) + "_" + std::to_string(b+1) + "_" +
+                    std::to_string(ieig+1) + "_" + std::to_string(iens+1));
+      }
+    }
+    // the residual (smallest scales) is what the bands leave
+    for (size_t it = 0; it < times.size(); ++it) dx[it] -= db[it];
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void DeterministicGETKF<MODEL, OBS>::readBandHofX(size_t iteration, const Observations_ & yref) {
+  util::Timer timer(classname(), "readBandHofX");
+  Observations_ ytmp(yref);
+  for (size_t b = 0; b < bandPert_.size(); ++b) {
+    for (size_t iens = 0; iens < nens_; ++iens) {
+      for (size_t ieig = 0; ieig < bandNeig_[b]; ++ieig) {
+        ytmp.read("hofxmb" + std::to_string(iteration) + "_" + std::to_string(b+1) + "_" +
+                  std::to_string(ieig+1) + "_" + std::to_string(iens+1));
+        Departures_ tmpDep = ytmp - yref;
+        this->updateAssimilatedMask(tmpDep);
+        HZband_[b]->setData(iens * bandNeig_[b] + ieig, tmpDep);
+      }
     }
   }
 }
@@ -811,6 +1042,20 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
   // Initialize R_ anew for each iteration
   this->R_.reset(new ObsErrors_(this->observersconf_, this->obspaces_));
 
+  // scale-dependent localization: bands for the prior update only (the posterior observer
+  // runs on the analysis ensemble, for which the band files do not apply)
+  const bool sdlNow = sdl_ && iteration == 0;
+  if (sdlNow) {
+    readBands();
+    HZband_.clear();
+    for (size_t b = 0; b < bandPert_.size(); ++b) {
+      HZband_.push_back(std::make_unique<DeparturesEnsemble_>(this->obspaces_,
+                                                             bandNeig_[b] * nens_));
+    }
+    Log::info() << "DeterministicGETKF scale dependent localization: hofxm<iter>_* hold the "
+                << "residual band, hofxmb<iter>_<band>_* the bands" << std::endl;
+  }
+
   if (readFromFile) {
     // compute/read H(x) for the original ensemble members
     // also computes omb_
@@ -822,7 +1067,7 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
     // reference for the modulated perturbations: H(xbmean) when the ensemble is recentred on a
     // control member (xbmean + Z_k(x_i - xbmean) are centred on xbmean), else mean H(x)
     Observations_ yref(yb_mean);
-    if (this->useControl()) yref.read("hofx_y_mean_xb" + std::to_string(iteration));
+    if (this->useControl() || sdlNow) yref.read("hofx_y_mean_xb" + std::to_string(iteration));
 
     // read modulated ensemble
     Observations_ ytmp(yb_mean);
@@ -838,6 +1083,7 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
         ii = ii + 1;
       }
     }
+    if (sdlNow) readBandHofX(iteration, yref);
     // hybrid: static anomalies in obs space, relative to H(xbmean)
     if (hybrid_ && iteration == 0) {
       Observations_ yrefStatic(yb_mean);
@@ -920,6 +1166,16 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
         Log::test() << "H(x) for member " << iens+1 << ":" << std::endl << tmpObs << std::endl;
         tmpObs.save("hofx"+std::to_string(iteration)+"_"+std::to_string(iens+1));
 
+        // scale bands (dx becomes the residual)
+        if (sdlNow) {
+          observeBands(iteration, iens, dx, yb_mean,
+                       [&](const Increment4D_ & dz, Departures_ & out) {
+                         out.zero();
+                         this->applyLinearToPerturbations(dz, flength, default_tstep,
+                                                          obsauxinc, moderrinc, posttl,
+                                                          posttrajtl, out);
+                       });
+        }
         // observe modulated members
         vertloc_.modulateIncrement(dx, Ztmp);
         for (size_t ieig = 0; ieig < neig_; ++ieig) {
@@ -961,7 +1217,7 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
       // reference for the modulated perturbations: H(xbmean) when the ensemble is recentred on
       // a control member (xbmean + Z_k(x_i - xbmean) are centred on xbmean), else mean H(x)
       Observations_ yref(yb_mean);
-      if (this->useControl()) yref.read("hofx_y_mean_xb" + std::to_string(iteration));
+      if (this->useControl() || sdlNow) yref.read("hofx_y_mean_xb" + std::to_string(iteration));
 
       // don't save QC filters, obs bias, ob errors, h(x) for the modulated ensemble members
       eckit::LocalConfiguration config;
@@ -986,6 +1242,18 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
         util::printRunStats("DeterministicGETKF calculate hofx");
         for (size_t it = 0; it < times.size(); ++it) {
           dx(it, 0).diff(ens_xx(it, iens), this->xbmean_[it]);
+        }
+        // scale bands, H(xbmean + E_k o x_b) - H(xbmean); dx becomes the residual
+        if (sdlNow) {
+          observeBands(iteration, iens, dx, yref,
+                       [&](const Increment4D_ & dz, Departures_ & out) {
+                         StateSet_ tmpState = this->xbmean_;
+                         for (size_t it = 0; it < times.size(); ++it) tmpState[it] += dz[it];
+                         Observations_ tmpObs(this->obspaces_);
+                         this->computeHofX4D(config, tmpState, tmpObs, flength, default_tstep,
+                                             obsaux, moderr, Rmat, qcflags);
+                         out = tmpObs - yref;
+                       });
         }
         vertloc_.modulateIncrement(dx, Ztmp);
         for (size_t ieig = 0; ieig < neig_; ++ieig) {
@@ -1049,6 +1317,16 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
       this->applyAssimilatedMask(tmpDeps);
       HXs_->setData(js, tmpDeps);
     }
+  }
+  if (sdlNow) {
+    for (size_t b = 0; b < HZband_.size(); ++b) {
+      for (size_t jc = 0; jc < HZband_[b]->size(); ++jc) {
+        tmpDeps = HZband_[b]->getData(jc);
+        this->applyAssimilatedMask(tmpDeps);
+        HZband_[b]->setData(jc, tmpDeps);
+      }
+    }
+    sdlActive_ = true;
   }
 
   return yb_mean;
@@ -1253,6 +1531,46 @@ Eigen::VectorXd DeterministicGETKF<MODEL, OBS>::alignLocalization(const Departur
 template <typename MODEL, typename OBS>
 void DeterministicGETKF<MODEL, OBS>::measurementUpdate(const IncrementSet_ & bkg_pert,
                                                        IncrementSet_ & ana_pert) {
+  if (sdl_) {
+    if (!sdlActive_) {
+      throw eckit::BadValue("scale dependent localization: band H(x) missing (computeHofX "
+                            "for the prior was not run)", Here());
+    }
+    this->checkObsSpaceFinite();
+    this->prepareUpdate();
+    // observation localization of each band: "band obs localizations.<name>" of each observer
+    // (a list), default its "obs localizations"; an empty list: the band is not seen by that
+    // obs space (e.g. radar with the large scales)
+    const std::vector<eckit::LocalConfiguration> obsconfs0 =
+        this->observersconf_.getSubConfigurations();
+    ASSERT(obsconfs0.size() == this->obspaces_.size());
+    bandObsloc_.clear();
+    bandUsed_.assign(bandNames_.size(), std::vector<bool>(obsconfs0.size(), true));
+    for (size_t b = 0; b < bandNames_.size(); ++b) {
+      std::vector<eckit::LocalConfiguration> obsconfs = obsconfs0;
+      for (size_t jj = 0; jj < obsconfs.size(); ++jj) {
+        eckit::LocalConfiguration & oc = obsconfs[jj];
+        const std::string key = "band obs localizations." + bandNames_[b];
+        if (oc.has(key)) {
+          const std::vector<eckit::LocalConfiguration> bl = oc.getSubConfigurations(key);
+          bandUsed_[b][jj] = !bl.empty();
+          oc.set("obs localizations", bl);
+        }
+        Log::info() << "DeterministicGETKF scale dependent localization: band " << bandNames_[b]
+                    << (bandUsed_[b][jj] ? " used" : " not used") << " by obs space "
+                    << this->obspaces_[jj].obsname()
+                    << (oc.has(key) ? "" : " (its obs localizations)") << std::endl;
+      }
+      eckit::LocalConfiguration wrap;
+      wrap.set("observers", obsconfs);
+      const eckit::LocalConfiguration bandObsConf(wrap, "observers");
+      bandObsloc_.push_back(std::make_unique<ObsLocalizations_>(bandObsConf, this->obspaces_));
+    }
+    for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
+      this->sdlUpdate(bkg_pert, ana_pert, i);
+    }
+    return;
+  }
   if (!hybrid_ || staticLocMethod_.empty()) {
     LocalEnsembleSolver<MODEL, OBS>::measurementUpdate(bkg_pert, ana_pert);
     return;
@@ -1373,6 +1691,142 @@ void DeterministicGETKF<MODEL, OBS>::twoLocalizationUpdate(const IncrementSet_ &
     }
   }
   this->applyWeights(bkg_pert, ana_pert, i);
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+Eigen::MatrixXd DeterministicGETKF<MODEL, OBS>::sdlLocalColumns(const IncrementSet_ & bkg,
+                                                                const GeometryIterator_ & i,
+                                                                size_t itime) const {
+  // z_jk = E_k o x_res,j + sum_b E_bk o x_bj  with x_res = x - sum_b x_b
+  //      = E_k o x_j + sum_b (E_bk - E_k) o x_bj,
+  // so only bands with their own vertical localization change the plain modulated columns
+  Eigen::MatrixXd Xc = vertloc_.modulateIncrement(bkg, i, itime);
+  for (size_t b = 0; b < bandPert_.size(); ++b) {
+    if (!bandVertloc_[b]) continue;
+    const size_t nb = bandNeig_[b];
+    const Eigen::MatrixXd Zm = vertloc_.modulateIncrement(*bandPert_[b], i, itime);
+    const Eigen::MatrixXd Zb = bandVertloc_[b]->modulateIncrement(*bandPert_[b], i, itime);
+    ASSERT(Zm.rows() == Xc.rows() && Zb.rows() == Xc.rows());
+    Xc -= Zm;
+    for (size_t iens = 0; iens < nens_; ++iens) {
+      for (size_t ieig = 0; ieig < nb; ++ieig) {
+        Xc.col(iens * neig_ + ieig) += Zb.col(iens * nb + ieig);
+      }
+    }
+  }
+  return Xc;
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void DeterministicGETKF<MODEL, OBS>::sdlUpdate(const IncrementSet_ & bkg_pert,
+                                               IncrementSet_ & ana_pert,
+                                               const GeometryIterator_ & i) {
+  const double miss = util::missingValue<double>();
+  const size_t nb = bandPert_.size();
+  // localization weights of the residual (g = 0, "obs localizations") and of the bands
+  // (g = b + 1), serialized over all obs spaces; missing outside each localization
+  std::vector<std::vector<double>> w(nb + 1);
+  std::vector<size_t> sizes;
+  {
+    Departures_ loc(this->obspaces_);
+    loc.ones();
+    this->obsloc().computeLocalization(i, loc);
+    this->applyAssimilatedMask(loc);
+    sizes = loc.serialSizes();
+    for (size_t jj = 0; jj < loc.size(); ++jj) loc[jj].serialize(w[0]);
+  }
+  for (size_t b = 0; b < nb; ++b) {
+    Departures_ loc(this->obspaces_);
+    loc.ones();
+    bandObsloc_[b]->computeLocalization(i, loc);
+    this->applyAssimilatedMask(loc);
+    for (size_t jj = 0; jj < loc.size(); ++jj) {
+      if (bandUsed_[b][jj]) {
+        loc[jj].serialize(w[b + 1]);
+      } else {
+        w[b + 1].insert(w[b + 1].end(), sizes[jj], miss);
+      }
+    }
+  }
+  const size_t ntot = w[0].size();
+  // local observations: those within any band's localization; rho_max = max_b rho_b
+  std::vector<double> ref(ntot, miss);
+  for (size_t g = 0; g <= nb; ++g) {
+    ASSERT(w[g].size() == ntot);
+    for (size_t n = 0; n < ntot; ++n) {
+      if (w[g][n] != miss) ref[n] = (ref[n] == miss) ? w[g][n] : std::max(ref[n], w[g][n]);
+    }
+  }
+  Departures_ support(this->obspaces_);
+  {
+    size_t idx = 0;
+    for (size_t jj = 0; jj < support.size(); ++jj) support[jj].deserialize(ref, idx);
+  }
+  const Eigen::VectorXd dy = this->omb_.packEigen(support);
+  if (dy.size() == 0) {
+    this->copyLocalIncrement(bkg_pert, i, ana_pert);
+    return;
+  }
+  // band weights on the local observations (packEigen order), 0 where a band has none
+  std::vector<Eigen::RowVectorXf> a(nb + 1);
+  for (size_t g = 0; g <= nb; ++g) {
+    std::vector<double> v(ntot, miss);
+    for (size_t n = 0; n < ntot; ++n) {
+      if (ref[n] == miss) continue;
+      const double rho = (w[g][n] == miss) ? 0.0 : w[g][n];
+      if (sdlMethod_ == "Z") {
+        v[n] = rho;
+      } else {
+        v[n] = (ref[n] > 0.0) ? std::sqrt(rho / ref[n]) : 0.0;
+      }
+    }
+    Departures_ dv(this->obspaces_);
+    size_t idx = 0;
+    for (size_t jj = 0; jj < dv.size(); ++jj) dv[jj].deserialize(v, idx);
+    const Eigen::VectorXd pv = dv.packEigen(support);
+    ASSERT(pv.size() == dy.size());
+    a[g] = pv.cast<float>().transpose();
+  }
+  // R: unlocalized (Z) or localized with rho_max (R)
+  Departures_ locR(support);
+  if (sdlMethod_ == "Z") {
+    locR.ones();
+    locR.mask(support);
+  }
+  this->R_->localize(locR);
+
+  // summed obs-space columns  y_jk = a_res o H(E_k o x_res,j) + sum_b a_b o H(E_bk o x_bj)
+  const Eigen::MatrixXf HZres = this->HZb_->packEigen(support);
+  Eigen::MatrixXf Yc = (HZres.array().rowwise() * a[0].array()).matrix();
+  for (size_t b = 0; b < nb; ++b) {
+    const Eigen::MatrixXf HZ = HZband_[b]->packEigen(support);
+    const size_t nbe = bandNeig_[b];
+    for (size_t iens = 0; iens < nens_; ++iens) {
+      for (size_t ieig = 0; ieig < nbe; ++ieig) {
+        Yc.row(iens * neig_ + ieig).array() += HZ.row(iens * nbe + ieig).array() *
+                                               a[b + 1].array();
+      }
+    }
+  }
+  const Eigen::MatrixXf Yb = this->Yb_->packEigen(support);
+  // plain GETKF weights with the summed columns (eigenproblem of size neig*k, as without SDL)
+  const float infl = this->inflopt_.getFloat("mult", 1.0);
+  oops::detGETKF_computeWeights(dy.cast<float>(), Yc, Yb, *this->R_, infl, useSVD_, wa_, Wa_);
+
+  for (size_t itime = 0; itime < bkg_pert.time_size(); ++itime) {
+    Eigen::MatrixXd Xb;
+    bkg_pert.packEigen(Xb, i, itime);
+    const Eigen::MatrixXd Xc = sdlLocalColumns(bkg_pert, i, itime);
+    const Eigen::VectorXd xa = oops::ETKF_updateEnsembleMean(Xc, wa_.cast<double>());
+    Eigen::MatrixXd Xa = oops::GETKF_updateEnsemblePerturbation(Xb, Xc * Wa_.cast<double>());
+    oops::ETKF_posteriorInflation(Xb, Xa, this->inflopt_);
+    oops::ETKF_updateAnalysis(Xa, xa);
+    ana_pert.setEigen(Xa, i, itime);
+  }
 }
 
 }  // namespace oops

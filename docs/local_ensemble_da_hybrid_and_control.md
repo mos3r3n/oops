@@ -122,3 +122,62 @@ local ensemble DA:
   sqrt(m) X_b updated with the reduced gain of P_hyb (as in Lei, Wang and Tan 2021). With
   `ensemble` the members follow the upstream GETKF, which uses m in the gain but does not
   inflate the members themselves.
+
+## Scale-dependent localization (scale bands, sum form)
+
+`local ensemble DA.scale dependent localization` (deterministic GETKF, `fortran ETKF: false`,
+3D, not with `hybrid`, cross validation or Nerger regulation). The member perturbations are split
+into bands, `x_j = x_{1,j} + ... + x_{B-1,j} + x_{res,j}`: the bands are filtered members given
+as files (e.g. large and medium scales), the residual (smallest scales) is computed as what they
+leave. Each band has its own vertical localization (eigenvectors `E_bk`) and its own observation
+localization `rho_b`. The modulated columns of all bands are **summed**, not concatenated
+(Buehner and Shlyaeva 2015 form, cross-scale covariances kept, still `Z Z^T`):
+
+    z_jk    = E_k o x_res,j + sum_b E_bk o x_b,j                 (model space, analysis point)
+    y_jk(o) = a_res(o) H(E_k o x_res,j) + sum_b a_b(o) H(E_bk o x_b,j)
+
+so the eigenproblem stays `neig*k`, as in the plain GETKF, and mean and members use the usual
+GETKF weights. Bands with fewer vertical eigenvectors than the residual are paired by eigenvector
+index (missing ones are zero); a band may not have more than the residual.
+
+* `localization method: Z` (default): `a_b = rho_b`, R unlocalized (Kotsuki et al. 2022).
+* `localization method: R`: R localized with `rho_max = max_b rho_b`, `a_b = sqrt(rho_b/rho_max)`.
+  With identical localizations this is exactly the plain GETKF (test).
+
+H(x): each modulated band is observed, `H(xbmean + E_bk o x_b,j) - H(xbmean)` (or with the linear
+observer); the residual as before (`hofxm*`, now relative to H(xbmean)). The bands are written as
+`hofxmb<iter>_<band>_<eig>_<mem>` (`driver.save modulated hofx`), so H(x) costs
+`(1 + sum_b neig_b/neig) * neig * k` observer calls.
+
+```yaml
+local ensemble DA:
+  solver: GETKF
+  fortran ETKF: false
+  vertical localization: {...}            # residual band
+  scale dependent localization:
+    localization method: Z                # or R
+    bands:
+    - name: large
+      members:                            # filtered states, member j <-> background member j
+        members from template: {...}
+      # perturbations: {...}              # or filtered perturbation files (mean removed)
+      variables: [uReconstructZonal, uReconstructMeridional, theta, qv, surface_pressure]
+      vertical localization: {...}        # optional, default the ensemble's
+    - name: medium
+      members: {...}
+observations:
+  observers:
+  - obs space: {...}                      # e.g. sondes
+    obs localizations: [{localization method: Horizontal Gaspari-Cohn, lengthscale: 30e3}]
+    band obs localizations:
+      large:  [{localization method: Horizontal Gaspari-Cohn, lengthscale: 300e3}]
+      medium: [{localization method: Horizontal Gaspari-Cohn, lengthscale: 100e3}]
+  - obs space: {...}                      # radar
+    obs localizations: [{localization method: Horizontal Gaspari-Cohn, lengthscale: 15e3}]
+    band obs localizations:
+      large: []                           # empty: this obs space does not see the band
+```
+
+A band missing from `band obs localizations` uses the observer's `obs localizations`. Variables
+not listed in a band's `variables` are zero in the band, i.e. entirely in the residual
+(hydrometeors, reflectivity).
