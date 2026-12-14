@@ -178,6 +178,25 @@ observations:
       large: []                           # empty: this obs space does not see the band
 ```
 
+Perturbation update (`scale dependent localization.perturbation update`):
+
+* `full` (default): `Xa = Xb + Xc Wa`, then the posterior inflation of `local ensemble DA.inflation`.
+* `bands`: `Xa_g = X_g + Z_g Wa` for every band g (residual: `X_res = Xb - sum_b X_b`), the
+  posterior inflation of that band (band `inflation: {rtps, rtpp}`, `residual inflation`; default
+  the global rtps/rtpp), then `Xa = sum_g Xa_g`. Without inflation this equals `full` (the update
+  is linear in the bands); RTPS per band (e.g. stronger for the large scales, whose spread a
+  narrow-localization EnKF tends to over-reduce) is not. `mult` stays global (prior).
+
+```yaml
+  scale dependent localization:
+    perturbation update: bands
+    residual inflation: {rtps: 0.7}
+    bands:
+    - name: large
+      inflation: {rtps: 0.9}
+      members: {...}
+```
+
 A band missing from `band obs localizations` uses the observer's `obs localizations`. Variables
 not listed in a band's `variables` are zero in the band, i.e. entirely in the residual
 (hydrometeors, reflectivity).

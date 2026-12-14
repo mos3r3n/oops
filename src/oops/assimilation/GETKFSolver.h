@@ -212,6 +212,9 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   std::vector<std::unique_ptr<DeparturesEnsemble_>> HZband_;  ///< modulated band H(x) perts.
   std::vector<std::unique_ptr<ObsLocalizations_>> bandObsloc_;  ///< per band
   std::vector<std::vector<bool>> bandUsed_;   ///< [band][obs space]: band seen by the obs space
+  bool pertUpdateBands_ = false;              ///< members updated band by band ("bands")
+  std::vector<eckit::LocalConfiguration> bandInfl_;  ///< posterior inflation of each band
+  eckit::LocalConfiguration residInfl_;       ///< posterior inflation of the residual
 
  private:
   /// Hybrid: read the static members and form their anomalies X_s (ensemble geometry)
@@ -480,6 +483,51 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
                   << bandNeig_.back() << " vertical eigenvectors ("
                   << (bandVertloc_.back() ? "own" : "ensemble's") << " vertical localization)"
                   << std::endl;
+    }
+    // Perturbation update: "full" (default) Xa = Xb + Xc Wa, then the posterior inflation of
+    // "local ensemble DA.inflation"; "bands": Xa_g = X_g + Z_g Wa for every band g (residual
+    // included), each with its own posterior inflation (band "inflation", "residual inflation";
+    // default the global rtps/rtpp), then Xa = sum_g Xa_g. Without inflation both are identical
+    // (the update is linear in the bands); RTPS per band is not.
+    const std::string pupd = sc.getString("perturbation update", "full");
+    if (pupd != "full" && pupd != "bands") {
+      throw eckit::BadValue("scale dependent localization.perturbation update must be full or "
+                            "bands", Here());
+    }
+    pertUpdateBands_ = (pupd == "bands");
+    auto posteriorOnly = [this](const eckit::LocalConfiguration & c) {
+      eckit::LocalConfiguration out;
+      out.set("rtps", c.getDouble("rtps", this->inflopt_.getDouble("rtps", 0.0)));
+      out.set("rtpp", c.getDouble("rtpp", this->inflopt_.getDouble("rtpp", 0.0)));
+      if (c.has("mult")) {
+        throw eckit::BadValue("scale dependent localization: per-band inflation takes rtps and "
+                              "rtpp only (mult is global, local ensemble DA.inflation.mult)",
+                              Here());
+      }
+      return out;
+    };
+    for (size_t b = 0; b < bandConfs_.size(); ++b) {
+      bandInfl_.push_back(posteriorOnly(bandConfs_[b].getSubConfiguration("inflation")));
+      if (pertUpdateBands_) {
+        Log::info() << "DeterministicGETKF scale dependent localization: band " << bandNames_[b]
+                    << " posterior inflation rtps = " << bandInfl_[b].getDouble("rtps")
+                    << ", rtpp = " << bandInfl_[b].getDouble("rtpp") << std::endl;
+      }
+    }
+    residInfl_ = posteriorOnly(sc.getSubConfiguration("residual inflation"));
+    if (pertUpdateBands_) {
+      Log::info() << "DeterministicGETKF scale dependent localization: members updated band by "
+                  << "band; residual posterior inflation rtps = " << residInfl_.getDouble("rtps")
+                  << ", rtpp = " << residInfl_.getDouble("rtpp") << std::endl;
+    } else if (sc.has("residual inflation")) {
+      throw eckit::BadValue("scale dependent localization: `residual inflation` needs "
+                            "`perturbation update: bands`", Here());
+    }
+    for (const eckit::LocalConfiguration & bc : bandConfs_) {
+      if (!pertUpdateBands_ && bc.has("inflation")) {
+        throw eckit::BadValue("scale dependent localization: band `inflation` needs "
+                              "`perturbation update: bands`", Here());
+      }
     }
     Log::info() << "DeterministicGETKF scale dependent localization: residual band, " << neig_
                 << " vertical eigenvectors; method " << sdlMethod_ << "; " << nanal_
@@ -1820,6 +1868,43 @@ void DeterministicGETKF<MODEL, OBS>::sdlUpdate(const IncrementSet_ & bkg_pert,
   for (size_t itime = 0; itime < bkg_pert.time_size(); ++itime) {
     Eigen::MatrixXd Xb;
     bkg_pert.packEigen(Xb, i, itime);
+    if (pertUpdateBands_) {
+      // band by band: Xa_g = X_g + Z_g Wa, posterior inflation of band g, Xa = sum_g Xa_g;
+      // xa = sum_g Z_g wa (= Xc wa). Residual: X_res = Xb - sum_b X_b,
+      // Z_res = E o Xb - sum_b E o X_b.
+      const Eigen::MatrixXd Wd = Wa_.cast<double>();
+      const Eigen::VectorXd wd = wa_.cast<double>();
+      Eigen::MatrixXd Xres = Xb;
+      Eigen::MatrixXd Zres = vertloc_.modulateIncrement(bkg_pert, i, itime);
+      Eigen::MatrixXd Xa = Eigen::MatrixXd::Zero(Xb.rows(), Xb.cols());
+      Eigen::VectorXd xa = Eigen::VectorXd::Zero(Xb.rows());
+      for (size_t b = 0; b < bandPert_.size(); ++b) {
+        Eigen::MatrixXd Xg;
+        bandPert_[b]->packEigen(Xg, i, itime);
+        ASSERT(Xg.rows() == Xb.rows() && Xg.cols() == Xb.cols());
+        Xres -= Xg;
+        Zres -= vertloc_.modulateIncrement(*bandPert_[b], i, itime);
+        const size_t nbe = bandNeig_[b];
+        const Eigen::MatrixXd Zm = bandVertLoc(b).modulateIncrement(*bandPert_[b], i, itime);
+        Eigen::MatrixXd Zg = Eigen::MatrixXd::Zero(Xb.rows(), nanal_);
+        for (size_t iens = 0; iens < nens_; ++iens) {
+          for (size_t ieig = 0; ieig < nbe; ++ieig) {
+            Zg.col(iens * neig_ + ieig) = Zm.col(iens * nbe + ieig);
+          }
+        }
+        xa += Zg * wd;
+        Eigen::MatrixXd Xag = oops::GETKF_updateEnsemblePerturbation(Xg, Zg * Wd);
+        oops::ETKF_posteriorInflation(Xg, Xag, bandInfl_[b]);
+        Xa += Xag;
+      }
+      xa += Zres * wd;
+      Eigen::MatrixXd Xar = oops::GETKF_updateEnsemblePerturbation(Xres, Zres * Wd);
+      oops::ETKF_posteriorInflation(Xres, Xar, residInfl_);
+      Xa += Xar;
+      oops::ETKF_updateAnalysis(Xa, xa);
+      ana_pert.setEigen(Xa, i, itime);
+      continue;
+    }
     const Eigen::MatrixXd Xc = sdlLocalColumns(bkg_pert, i, itime);
     const Eigen::VectorXd xa = oops::ETKF_updateEnsembleMean(Xc, wa_.cast<double>());
     Eigen::MatrixXd Xa = oops::GETKF_updateEnsemblePerturbation(Xb, Xc * Wa_.cast<double>());
