@@ -128,6 +128,11 @@ class LocalEnsembleSolver {
     }
   }
 
+  /// Restrict the assimilated mask to observations with valid values in every obs-space
+  /// perturbation of the solver other than Yb_ (e.g. modulated or static columns), after the
+  /// mask has been rebuilt (computeControlInnovations). Default: nothing.
+  virtual void maskWithSolverPerturbations() {}
+
   virtual void prepareUpdate() {
     if (hybridRequested_) {
       throw eckit::NotImplemented("`local ensemble DA.hybrid` (static ensemble) is only "
@@ -740,6 +745,8 @@ Observations<OBS> LocalEnsembleSolver<MODEL, OBS>::computeControlInnovations(
     tmpDeps = Yb_->getData(iens);
     updateAssimilatedMask(tmpDeps);
   }
+  // and valid for every other obs-space perturbation the solver uses (modulated, static, bands)
+  maskWithSolverPerturbations();
   for (size_t iens = 0; iens < Yb_->size(); ++iens) {
     tmpDeps = Yb_->getData(iens);
     applyAssimilatedMask(tmpDeps);
@@ -747,8 +754,8 @@ Observations<OBS> LocalEnsembleSolver<MODEL, OBS>::computeControlInnovations(
   }
   applyAssimilatedMask(omb_);
   applyAssimilatedMask(ycontrol);
-  // (modulated GETKF perturbations need no re-masking: the local update packs them through
-  // a localization vector that has the assimilated mask applied)
+  // (the other perturbations need no re-masking: the local update packs them through a
+  // localization vector that has the assimilated mask applied)
   return ycontrol;
 }
 // -----------------------------------------------------------------------------

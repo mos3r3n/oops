@@ -229,3 +229,14 @@ static members` / `static vertical localization` and a band `vertical localizati
 hybrid (the members), the residual and each band once per member for SDL
 (`hofxm<iter>_1_<mem>`, `hofxmb<iter>_<band>_1_<mem>`); `fortran ETKF: false` and no cross
 validation with the extensions.
+
+## Notes (review 2026-12-14)
+
+* Posterior observer (`driver.do posterior observer`, iteration 1): only the members' H(x) are
+  computed; the modulated, static and band H(x) (`hofxm1_*`, ...) are no longer computed for it
+  (they were unused and cost neig times the members' H(x)).
+* Dual-resolution control: when the assimilated mask is rebuilt from the control's QC, it is also
+  restricted to observations with valid modulated, static and band H(x) perturbations
+  (`maskWithSolverPerturbations`), as it is without a control.
+* `read HX from disk`: missing values in the read modulated H(x) now remove the observation from
+  the assimilated mask, as when they are computed.

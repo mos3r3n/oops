@@ -152,6 +152,19 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
     }
   }
 
+  /// The assimilated mask also requires valid column perturbations (modulated, static, bands)
+  void maskWithSolverPerturbations() override {
+    auto maskWith = [this](const DeparturesEnsemble_ * ens) {
+      for (size_t jc = 0; ens && jc < ens->size(); ++jc) {
+        this->updateAssimilatedMask(ens->getData(jc));
+      }
+    };
+    maskWith(HZb_.get());
+    maskWith(HXs_.get());
+    maskWith(HXsRaw_.get());
+    for (const auto & hz : HZband_) maskWith(hz.get());
+  }
+
   /// Whole local update: scale-dependent localization, or the hybrid with a separate static
   /// obs localization, have their own loops; otherwise the common loop of LocalEnsembleSolver
   /// (which calls the derived solver's local update, see hybridActive / hybridLocalUpdate)
@@ -347,7 +360,7 @@ AugmentedLocalEnsembleSolver<MODEL, OBS>::AugmentedLocalEnsembleSolver(
     hybridOff = w >= 1.0 && !hc.getBool("keep static part at weight 1", false);
     if (hybridOff) {
       Log::info() << "Hybrid: weight = " << w << " >= 1, static part "
-                  << "switched off; running the plain GETKF" << std::endl;
+                  << "switched off; running the plain solver" << std::endl;
     }
   }
   if (localEnsConfig.has("hybrid") && !hybridOff) {
@@ -1114,8 +1127,10 @@ Observations<OBS> AugmentedLocalEnsembleSolver<MODEL, OBS>::computeHofX(const St
                                                               size_t iteration, bool readFromFile) {
   util::Timer timer(classname(), "computeHofX");
 
-  // no vertical modulation and nothing augmented (plain LETKF): the common H(x), no H(Z)
-  if (vertloc_.identity() && !hybrid_ && !sdl_) {
+  // Only the members' H(x) are needed (no column H(Z)): without vertical modulation and nothing
+  // augmented (plain LETKF), and for the posterior observer (iteration > 0, which needs the
+  // mean H(x) only; the modulated H(x) would cost neig times the members' H(x)).
+  if ((vertloc_.identity() && !hybrid_ && !sdl_) || iteration > 0) {
     return LocalEnsembleSolver<MODEL, OBS>::computeHofX(ens_xx, iteration, readFromFile);
   }
 
@@ -1167,7 +1182,9 @@ Observations<OBS> AugmentedLocalEnsembleSolver<MODEL, OBS>::computeHofX(const St
       for (size_t ieig = 0; ieig < neig_; ++ieig) {
         ytmp.read("hofxm"+std::to_string(iteration)+"_"+std::to_string(ieig+1)+
                       "_"+std::to_string(iens+1));
-        HZb_->setData(ii, ytmp - yref);
+        Departures_ tmpDep = ytmp - yref;
+        this->updateAssimilatedMask(tmpDep);
+        HZb_->setData(ii, tmpDep);
         ii = ii + 1;
       }
     }
