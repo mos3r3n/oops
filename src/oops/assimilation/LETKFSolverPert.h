@@ -116,6 +116,12 @@ StochasticLETKF<MODEL, OBS>::StochasticLETKF(ObsSpaces_ & obspaces, const Geomet
     OmbPertDepEns_(obspaces, this->nens_),
     useSVD_(this->svdRequested(config)) {
   Log::trace() << "StochasticLETKF<MODEL, OBS>::create starting" << std::endl;
+  if (config.has("local ensemble DA.hybrid") ||
+      config.has("local ensemble DA.scale dependent localization")) {
+    throw eckit::NotImplemented("`local ensemble DA.hybrid` and `scale dependent localization` "
+                                "are only implemented for the deterministic LETKF and GETKF",
+                                Here());
+  }
   Log::trace() << "StochasticLETKF<MODEL, OBS>::create done" << std::endl;
 }
 

@@ -12,6 +12,7 @@ endfunction(CREATE_SYMLINK)
 
 list(
   APPEND oops_src_files
+  oops/assimilation/AugmentedLocalEnsembleSolver.h
   oops/assimilation/BMatrix.h
   oops/assimilation/CMatrix.h
   oops/assimilation/ControlIncrement.h

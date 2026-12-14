@@ -131,11 +131,11 @@ class LocalEnsembleSolver {
   virtual void prepareUpdate() {
     if (hybridRequested_) {
       throw eckit::NotImplemented("`local ensemble DA.hybrid` (static ensemble) is only "
-                                  "implemented for the deterministic GETKF", Here());
+                                  "implemented for the deterministic LETKF and GETKF", Here());
     }
     if (sdlRequested_) {
       throw eckit::NotImplemented("`local ensemble DA.scale dependent localization` is only "
-                                  "implemented for the deterministic GETKF", Here());
+                                  "implemented for the deterministic LETKF and GETKF", Here());
     }
   }
 
@@ -827,15 +827,7 @@ LocalEnsembleSolverFactory<MODEL, OBS>::create(ObsSpaces_ & obspaces, const Geom
                                   const eckit::Configuration & conf, size_t nens,
                                   const StateSet_ & xbmean, const Variables & incvars) {
   Log::trace() << "LocalEnsembleSolver<MODEL, OBS>::create starting" << std::endl;
-  std::string id = conf.getString("local ensemble DA.solver");
-  // LETKF with a static ensemble (hybrid) or scale bands: the deterministic GETKF class in its
-  // LETKF mode (no vertical modulation, LETKF update; see GETKFSolver.h)
-  if (id == "Deterministic LETKF" && (conf.has("local ensemble DA.hybrid") ||
-                                      conf.has("local ensemble DA.scale dependent localization"))) {
-    Log::info() << "LocalEnsembleSolver: Deterministic LETKF with hybrid / scale dependent "
-                << "localization runs as the GETKF class in LETKF mode" << std::endl;
-    id = "Deterministic GETKF";
-  }
+  const std::string id = conf.getString("local ensemble DA.solver");
   typename std::map<std::string, LocalEnsembleSolverFactory<MODEL, OBS>*>::iterator
     jloc = getMakers().find(id);
   if (jloc == getMakers().end()) {

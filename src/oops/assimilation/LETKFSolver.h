@@ -17,8 +17,10 @@
 #include <tuple>
 #include <vector>
 
+#include "eckit/config/LocalConfiguration.h"
+#include "oops/assimilation/AugmentedLocalEnsembleSolver.h"
 #include "oops/assimilation/ETKFLinearAlgebra.h"
-#include "oops/assimilation/LocalEnsembleSolver.h"
+#include "oops/assimilation/gletkfInterface.h"
 #include "oops/base/Departures.h"
 #include "oops/base/DeparturesEnsemble.h"
 #include "oops/base/Geometry.h"
@@ -43,9 +45,16 @@ namespace oops {
  * Hunt, B. R., Kostelich, E. J., & Szunyogh, I. (2007). Efficient data
  * assimilation for spatiotemporal chaos: A local ensemble transform Kalman
  * filter. Physica D: Nonlinear Phenomena, 230(1-2), 112-126.
+ *
+ * Optional hybrid covariance ("local ensemble DA.hybrid") and scale-dependent localization
+ * ("local ensemble DA.scale dependent localization") from AugmentedLocalEnsembleSolver, with
+ * the members as columns (no vertical modulation; vertical localization in the obs
+ * localizations) and the inflated member update sqrt(m) Xb + sqrt(m) Z Wa, which is the LETKF
+ * transform when Z = Xb (prior multiplicative inflation as in the LETKF).
  */
 template <typename MODEL, typename OBS>
-class DeterministicLETKF : public LocalEnsembleSolver<MODEL, OBS> {
+class DeterministicLETKF : public AugmentedLocalEnsembleSolver<MODEL, OBS> {
+  typedef AugmentedLocalEnsembleSolver<MODEL, OBS> Base_;
   typedef Departures<OBS>             Departures_;
   typedef DeparturesEnsemble<OBS>     DeparturesEnsemble_;
   typedef Geometry<MODEL>             Geometry_;
@@ -67,7 +76,10 @@ class DeterministicLETKF : public LocalEnsembleSolver<MODEL, OBS> {
                      const StateSet_ &,
                      const Variables &);
 
-  /// KF update + posterior inflation at a grid point location (GeometryIterator_)
+  using Base_::measurementUpdate;
+
+  /// KF update + posterior inflation at a grid point location (GeometryIterator_);
+  /// the hybrid update when the static ensemble is in use
   void measurementUpdate(const Eigen::VectorXd &,
                          const ObsErrors_ &,
                          const Departures_ &,
@@ -124,12 +136,15 @@ class DeterministicLETKF : public LocalEnsembleSolver<MODEL, OBS> {
                             IncrementSet_ &,
                             const GeometryIterator_ &);
 
-  Eigen::MatrixXf Wa_;  // transformation matrix for ens. perts. Xa=Xf*Wa
-  Eigen::VectorXf wa_;  // transformation matrix for ens. mean xa=xf*wa
-
-  const size_t nens_;   // ensemble size
   bool fortranETKF_;
-  const bool useSVD_;
+
+ private:
+  /// no vertical modulation of the columns
+  static eckit::LocalConfiguration noVerticalModulation() {
+    eckit::LocalConfiguration c;
+    c.set("identity", true);
+    return c;
+  }
 };
 
 // -----------------------------------------------------------------------------
@@ -140,16 +155,15 @@ DeterministicLETKF<MODEL, OBS>::DeterministicLETKF(ObsSpaces_ & obspaces,
                                                    const eckit::Configuration & config, size_t nens,
                                                    const StateSet_ & xbmean,
                                                    const Variables & incvars)
-  : LocalEnsembleSolver<MODEL, OBS>(obspaces, geometry, config, nens, xbmean, incvars),
-    nens_(nens),
-    fortranETKF_(config.getBool("local ensemble DA.fortran ETKF", false)),
-    useSVD_(this->svdRequested(config)) {
+  : Base_(obspaces, geometry, config, nens, xbmean, incvars, noVerticalModulation(), true,
+          config.getBool("local ensemble DA.fortran ETKF", false)),
+    fortranETKF_(config.getBool("local ensemble DA.fortran ETKF", false)) {
   Log::trace() << "DeterministicLETKF<MODEL, OBS>::create starting" << std::endl;
   Log::info() << "Using EIGEN implementation of LETKF" << std::endl;
 
   // pre-allocate transformation matrices
-  Wa_.resize(nens_, nens_);
-  wa_.resize(nens_);
+  this->Wa_.resize(this->nens_, this->nens_);
+  this->wa_.resize(this->nens_);
 
   const eckit::LocalConfiguration localEnsConfig = config.getSubConfiguration("local ensemble DA");
   this->doCrossValidation = localEnsConfig.has("cross validation");
@@ -179,6 +193,11 @@ void DeterministicLETKF<MODEL, OBS>::measurementUpdate(const Eigen::VectorXd & l
                                                        const IncrementSet_ & bkg_pert,
                                                        const GeometryIterator_ & i,
                                                        IncrementSet_ & ana_pert) {
+  // hybrid: augmented columns [members, static anomalies]
+  if (this->hybridActive()) {
+    this->hybridLocalUpdate(local_omb_vec, R, locvector, bkg_pert, i, ana_pert);
+    return;
+  }
   const Eigen::MatrixXf local_Yb_mat_f = (this->Yb_)->packEigen(locvector);
   if (this->doCrossValidation) {
     this->Wa_.setZero();
@@ -231,7 +250,8 @@ void DeterministicLETKF<MODEL, OBS>::computeWeights(const Eigen::VectorXd & dy,
                    invVarR_f.data(), this->nens_, neigv,
                    getkf_inflation, denkf, getkf, infl);
   } else {
-    oops::detLETKF_computeWeights(dy.cast<float>(), Yb, R, (nens_ - 1) / infl, useSVD_, wa_, Wa_);
+    oops::detLETKF_computeWeights(dy.cast<float>(), Yb, R, (this->nens_ - 1) / infl,
+                                  this->useSVD_, this->wa_, this->Wa_);
   }
 }
 
@@ -257,7 +277,7 @@ void DeterministicLETKF<MODEL, OBS>::computeWeights(const Eigen::VectorXd & dy,
 
   oops::detGETKF_computeWeights(
       dy.cast<float>(), Yb, YbRinvYbpI, YbRinv, Yb, R, infl,
-      excludedProjection, includedProjection, computeMeanWeights, wa_, Wa_);
+      excludedProjection, includedProjection, computeMeanWeights, this->wa_, this->Wa_);
 }
 
 // -----------------------------------------------------------------------------
