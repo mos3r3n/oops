@@ -200,3 +200,24 @@ Perturbation update (`scale dependent localization.perturbation update`):
 A band missing from `band obs localizations` uses the observer's `obs localizations`. Variables
 not listed in a band's `variables` are zero in the band, i.e. entirely in the residual
 (hydrometeors, reflectivity).
+
+## LETKF with hybrid and scale-dependent localization (LETKF mode)
+
+`solver: Deterministic LETKF` with `hybrid` or `scale dependent localization` is created as the
+deterministic GETKF class in **LETKF mode** (the factory redirects it; the plain LETKF is
+unchanged otherwise):
+
+* no vertical modulation (`VerticalLocEV` with `identity: true`, neig = 1); vertical
+  localization goes in the obs localizations (e.g. `Vertical localization` / the UFO
+  `channel dependent vertical coordinate` for radiances), as in the LETKF; no
+  `local ensemble DA.vertical localization` needed;
+* the member columns are the members, so no modulated H(x) (`hofxm*`) is computed or written;
+  with SDL the residual is observed once per member (`hofxm<iter>_1_<mem>`) and each band once
+  per member (`hofxmb<iter>_<band>_1_<mem>`);
+* with the static part off (weight >= 1) the update is the LETKF itself (Hunt et al. 2007);
+* hybrid/SDL members: gain form on the inflated prior, `Xa = sqrt(m) Xb + sqrt(m) Z Wa` with the
+  weights computed from `sqrt(m) Y` and mult 1, which is exactly the LETKF symmetric-square-root
+  transform when Z = Xb (checked numerically to 1e-15), so prior `mult` acts as in the LETKF;
+* not allowed: `modulate static members` / `static vertical localization`, band `vertical
+  localization` (use `static obs localizations` / `band obs localizations` with a vertical
+  localization), cross validation, `fortran ETKF: true`.

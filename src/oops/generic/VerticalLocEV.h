@@ -17,6 +17,7 @@
 #include <boost/make_unique.hpp>
 
 #include "eckit/config/Configuration.h"
+#include "eckit/exception/Exceptions.h"
 
 #include "oops/base/Geometry.h"
 #include "oops/base/Increment4D.h"
@@ -63,6 +64,10 @@ class VerticalLocEV: private util::ObjectCounter<VerticalLocEV<MODEL>> {
 // returns number of retained eigen modes
   size_t neig() const {return neig_;}
 
+// no vertical localization ("identity: true"): one mode, modulation returns the input
+// (LETKF-equivalent use of the modulated-ensemble code)
+  bool identity() const {return identity_;}
+
 // tests if the truncation and rescaling are done properly
   bool testTruncateEvecs(const Geometry_ &);
 
@@ -99,6 +104,7 @@ class VerticalLocEV: private util::ObjectCounter<VerticalLocEV<MODEL>> {
   double vertLocDist_;
   std::string locUnits_;
   bool readEVs_;
+  bool identity_ = false;
 };
 // -----------------------------------------------------------------------------
 template<typename MODEL>
@@ -106,11 +112,20 @@ template<typename MODEL>
                                       const State_ & x, const Variables & incvars)
   : sqrtVertLoc_(), incvars_(incvars),
     vertLocToll_(conf.getDouble("fraction of retained variance", 1.0)),
-    vertLocDist_(conf.getDouble("lengthscale")), locUnits_(conf.getString("lengthscale units")),
-    readEVs_(conf.getBool("read eigen vectors", false))
+    vertLocDist_(conf.getDouble("lengthscale", 0.0)),
+    locUnits_(conf.getString("lengthscale units", "")),
+    readEVs_(conf.getBool("read eigen vectors", false)), identity_(conf.getBool("identity", false))
 {
     // read vertical localization configuration
 
+    if (!identity_ && !(conf.has("lengthscale") && conf.has("lengthscale units"))) {
+      throw eckit::BadValue("VerticalLocEV needs `lengthscale` and `lengthscale units`", Here());
+    }
+    if (identity_) {
+      neig_ = 1;
+      oops::Log::info() << "VerticalLocEV: identity (no vertical modulation)" << std::endl;
+      return;
+    }
     if (readEVs_) {
       oops::Log::info() << "Reading precomputed vertical localization EVs from disk" << std::endl;
       readEVsFromDisk(x.geometry(), x.validTime(), conf);
@@ -315,6 +330,10 @@ void VerticalLocEV<MODEL>::modulateIncrement(const Increment4D_ & incr,
   // TODO(Issue #812) catch a special case where some variables in the gp are not 3D
   // consider doing it once instead of replicating this for each gp (Issue #813)
 
+  if (identity_) {
+    for (size_t itime=0; itime < incr.size(); ++itime) incrsOut(itime, 0) = incr[itime];
+    return;
+  }
   for (size_t ieig=0; ieig < neig_; ++ieig) {
     // modulate an increment
     for (size_t itime=0; itime < incr.size(); ++itime) {
@@ -341,6 +360,11 @@ Eigen::MatrixXd VerticalLocEV<MODEL>::modulateIncrement(
                                   const GeometryIterator_ & gi,
                                   size_t itime) const {
     // modulate an increment at grid point
+    if (identity_) {
+      Eigen::MatrixXd X;
+      incrs.packEigen(X, gi, itime);
+      return X;
+    }
 
     size_t nv = 0;
     std::vector<double> EvecRepl;

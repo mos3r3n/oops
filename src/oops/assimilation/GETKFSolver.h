@@ -84,6 +84,12 @@ namespace oops {
  * with a_b = rho_b ("localization method: Z", R unlocalized; Kotsuki et al. 2022) or
  * a_b = sqrt(rho_b / rho_max), R localized with rho_max = max_b rho_b ("R"; identical
  * localizations then reproduce the plain GETKF). The number of columns stays neig*k.
+ *
+ * LETKF mode: "solver: Deterministic LETKF" with "hybrid" or "scale dependent localization" is
+ * created as this class with no vertical modulation (identity, neig = 1; vertical localization
+ * through the observation localizations, as in the LETKF). The plain update is the LETKF itself;
+ * hybrid/SDL members are updated with the gain form on the inflated prior sqrt(m) X_b, which
+ * equals the LETKF symmetric-square-root update when the columns are the members.
  */
 template <typename MODEL, typename OBS>
 class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
@@ -174,6 +180,7 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   size_t nanal_;
   bool fortranETKF_;
   const bool useSVD_;
+  bool letkfMode_ = false;          ///< LETKF mode (no vertical modulation, see above)
   bool saveModulatedHofX_ = true;   ///< write hofxm<iter>_<eig>_<mem> to the obs spaces
   bool saveStaticHofX_ = true;      ///< write hofxs<iter>_<eig>_<j> to the obs spaces
 
@@ -259,6 +266,26 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   /// SDL: summed modulated columns at grid point \p i (model space)
   Eigen::MatrixXd sdlLocalColumns(const IncrementSet_ & bkg, const GeometryIterator_ & i,
                                   size_t itime) const;
+  /// sqrt(mult) for the member update in LETKF mode (inflated prior), else 1
+  double memberInflation() const {
+    return letkfMode_ ? std::sqrt(this->inflopt_.getDouble("mult", 1.0)) : 1.0;
+  }
+  static bool localEnsConfigHasCV(const eckit::Configuration & config) {
+    return config.has("local ensemble DA.cross validation");
+  }
+  /// "Deterministic LETKF" (LETKF mode)
+  static bool isLETKF(const eckit::Configuration & config) {
+    return config.getString("local ensemble DA.solver", "") == "Deterministic LETKF";
+  }
+  /// vertical localization: the configured one, identity in LETKF mode
+  static eckit::LocalConfiguration vertLocConfig(const eckit::Configuration & config) {
+    if (isLETKF(config)) {
+      eckit::LocalConfiguration c;
+      c.set("identity", true);
+      return c;
+    }
+    return config.getSubConfiguration("local ensemble DA.vertical localization");
+  }
   const VerticalLocEV_ & bandVertLoc(size_t b) const {
     return bandVertloc_[b] ? *bandVertloc_[b] : vertloc_;
   }
@@ -320,13 +347,25 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
   : LocalEnsembleSolver<MODEL, OBS>(obspaces, geometry, config, nens, xbmean, incvars),
     nens_(nens),
     geometry_(geometry),
-    vertloc_(config.getSubConfiguration("local ensemble DA.vertical localization"), xbmean[0],
-             incvars),
+    vertloc_(vertLocConfig(config), xbmean[0], incvars),
     neig_(vertloc_.neig()),
     nanal_(neig_ * nens_),
-    fortranETKF_(config.getBool("local ensemble DA.fortran ETKF", true)),
+    fortranETKF_(config.getBool("local ensemble DA.fortran ETKF", !isLETKF(config))),
     useSVD_(this->svdRequested(config)) {
   Log::trace() << "DeterministicGETKF<MODEL, OBS>::create starting" << std::endl;
+  letkfMode_ = isLETKF(config);
+  if (letkfMode_) {
+    Log::info() << "DeterministicGETKF: LETKF mode (no vertical modulation; vertical "
+                << "localization through the obs localizations)" << std::endl;
+    if (fortranETKF_) {
+      throw eckit::BadValue("LETKF with hybrid or scale dependent localization needs "
+                            "`fortran ETKF: false`", Here());
+    }
+    if (localEnsConfigHasCV(config)) {
+      throw eckit::NotImplemented("LETKF mode (hybrid / scale dependent localization) with "
+                                  "cross validation", Here());
+    }
+  }
   // Modulated and static H(x) are written to the obs spaces only for a later solver job
   // ("read HX from disk"); in a one-step run they can be skipped to save I/O and memory.
   saveModulatedHofX_ = config.getBool("driver.save modulated hofx", true);
@@ -382,6 +421,11 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
       modulateStatic_ = true;
       vertlocStatic_ = std::make_unique<VerticalLocEV_>(
           hybConf_.getSubConfiguration("static vertical localization"), xbmean[0], incvars);
+    }
+    if (letkfMode_ && modulateStatic_) {
+      throw eckit::BadValue("LETKF hybrid: no `modulate static members` / `static vertical "
+                            "localization` (vertical localization is in the obs localizations; "
+                            "use `static obs localizations` for the static part)", Here());
     }
     neigStatic_ = vertlocStatic_ ? vertlocStatic_->neig() : neig_;
     if (modulateStatic_) {
@@ -465,6 +509,11 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
                               "one of `members` (filtered states) or `perturbations`", Here());
       }
       bandNames_.push_back(name);
+      if (letkfMode_ && bc.has("vertical localization")) {
+        throw eckit::BadValue("LETKF scale dependent localization: band `" + name + "` cannot "
+                              "have a `vertical localization`; put a vertical localization in its "
+                              "`band obs localizations`", Here());
+      }
       if (bc.has("vertical localization")) {
         bandVertloc_.push_back(std::make_unique<VerticalLocEV_>(
             bc.getSubConfiguration("vertical localization"), xbmean[0], incvars));
@@ -1093,6 +1142,8 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
   // scale-dependent localization: bands for the prior update only (the posterior observer
   // runs on the analysis ensemble, for which the band files do not apply)
   const bool sdlNow = sdl_ && iteration == 0;
+  // LETKF mode without bands: the unmodulated columns are the members, H(Z) = Yb (no extra H(x))
+  const bool membersAsColumns = letkfMode_ && !sdlNow;
   if (sdlNow) {
     readBands();
     HZband_.clear();
@@ -1120,7 +1171,10 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
     // read modulated ensemble
     Observations_ ytmp(yb_mean);
     size_t ii = 0;
-    for (size_t iens = 0; iens < nens_; ++iens) {
+    for (size_t iens = 0; membersAsColumns && iens < nens_; ++iens) {
+      HZb_->setData(iens, this->Yb_->getData(iens));
+    }
+    for (size_t iens = 0; !membersAsColumns && iens < nens_; ++iens) {
       Log::info() << " DeterministicGETKF::computeHofX starting ensemble member "
                   << iens+1 << std::endl;
       util::printRunStats("DeterministicGETKF read hofx");
@@ -1224,6 +1278,11 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
                                                           posttrajtl, out);
                        });
         }
+        if (membersAsColumns) {
+          HZb_->setData(iens, tmpDeps);
+          ii = ii + 1;
+          continue;
+        }
         // observe modulated members
         vertloc_.modulateIncrement(dx, Ztmp);
         for (size_t ieig = 0; ieig < neig_; ++ieig) {
@@ -1285,6 +1344,11 @@ Observations<OBS> DeterministicGETKF<MODEL, OBS>::computeHofX(const StateSet_ & 
       ObsErrors_ Rmat(this->observersconf_, this->obspaces_);
       // compute H(x) for the modulated ensemble members
       for (size_t iens = 0; iens < nens_; ++iens) {
+        if (membersAsColumns) {
+          HZb_->setData(iens, this->Yb_->getData(iens));
+          ii = ii + 1;
+          continue;
+        }
         Log::info() << " DeterministicGETKF::computeHofX starting ensemble member "
                     << iens+1 << std::endl;
         util::printRunStats("DeterministicGETKF calculate hofx");
@@ -1392,6 +1456,12 @@ void DeterministicGETKF<MODEL, OBS>::computeWeights(const Eigen::VectorXd & dy,
   util::Timer timer(classname(), "computeWeights");
   const float infl = this->inflopt_.getFloat("mult", 1.0);
 
+  if (letkfMode_) {
+    // LETKF mode, static part off: the LETKF itself (Hunt et al. 2007)
+    oops::detLETKF_computeWeights(dy.cast<float>(), YbOrig, R, (nens_ - 1) / infl, useSVD_,
+                                  wa_, Wa_);
+    return;
+  }
   if (fortranETKF_) {
     // cast eigen<double> to eigen<float>
     const Eigen::VectorXf dy_f = dy.cast<float>();
@@ -1468,7 +1538,14 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridWeights(const Eigen::VectorXd 
     wa_ = hybridMeanWeights(dy, Yc, R);
     Eigen::VectorXf waDyn;
     const float infl = this->inflopt_.getFloat("mult", 1.0);
-    oops::detGETKF_computeWeights(dy.cast<float>(), HZ, YbOrig, R, infl, useSVD_, waDyn, Wa_);
+    if (letkfMode_) {
+      // gain form on the inflated prior (= LETKF transform of the members)
+      const float sm = static_cast<float>(memberInflation());
+      oops::detGETKF_computeWeights(dy.cast<float>(), sm * HZ, sm * YbOrig, R, 1.0f, useSVD_,
+                                    waDyn, Wa_);
+    } else {
+      oops::detGETKF_computeWeights(dy.cast<float>(), HZ, YbOrig, R, infl, useSVD_, waDyn, Wa_);
+    }
   }
 }
 
@@ -1496,7 +1573,8 @@ void DeterministicGETKF<MODEL, OBS>::applyWeights(const IncrementSet_ & bkg_pert
       Eigen::MatrixXd Xa = pertUpdateHybrid_
         ? oops::GETKF_updateEnsemblePerturbation(
               std::sqrt(this->inflopt_.getDouble("mult", 1.0)) * Xb, Xc * Wa_.cast<double>())
-        : oops::GETKF_updateEnsemblePerturbation(Xb, Xdyn * Wa_.cast<double>());
+        : oops::GETKF_updateEnsemblePerturbation(memberInflation() * Xb,
+                                                 memberInflation() * Xdyn * Wa_.cast<double>());
       oops::ETKF_posteriorInflation(Xb, Xa, this->inflopt_);
       oops::ETKF_updateAnalysis(Xa, xa);
       ana_pert.setEigen(Xa, i, itime);
@@ -1510,7 +1588,7 @@ void DeterministicGETKF<MODEL, OBS>::applyWeights(const IncrementSet_ & bkg_pert
                                     this->wa_,
                                     this->Wa_,
                                     this->inflopt_,
-                                    &(vertloc_));
+                                    letkfMode_ ? nullptr : &(vertloc_));
 }
 
 // -----------------------------------------------------------------------------
@@ -1733,9 +1811,10 @@ void DeterministicGETKF<MODEL, OBS>::twoLocalizationUpdate(const IncrementSet_ &
       this->R_->localize(locEr);
       Eigen::VectorXf waDyn;
       const float infl = this->inflopt_.getFloat("mult", 1.0);
-      oops::detGETKF_computeWeights(dyE.cast<float>(), this->HZb_->packEigen(locE),
-                                    this->Yb_->packEigen(locE), *this->R_, infl, useSVD_,
-                                    waDyn, Wa_);
+      const float sm = static_cast<float>(memberInflation());
+      oops::detGETKF_computeWeights(dyE.cast<float>(), sm * this->HZb_->packEigen(locE),
+                                    sm * this->Yb_->packEigen(locE), *this->R_,
+                                    letkfMode_ ? 1.0f : infl, useSVD_, waDyn, Wa_);
     }
   }
   this->applyWeights(bkg_pert, ana_pert, i);
@@ -1861,9 +1940,14 @@ void DeterministicGETKF<MODEL, OBS>::sdlUpdate(const IncrementSet_ & bkg_pert,
     }
   }
   const Eigen::MatrixXf Yb = this->Yb_->packEigen(support);
-  // plain GETKF weights with the summed columns (eigenproblem of size neig*k, as without SDL)
+  // plain GETKF weights with the summed columns (eigenproblem of size neig*k, as without SDL);
+  // LETKF mode: gain form on the inflated prior, sm = sqrt(mult) in the columns (mean and
+  // members), weights with mult 1
   const float infl = this->inflopt_.getFloat("mult", 1.0);
-  oops::detGETKF_computeWeights(dy.cast<float>(), Yc, Yb, *this->R_, infl, useSVD_, wa_, Wa_);
+  const double sm = memberInflation();
+  const float smf = static_cast<float>(sm);
+  oops::detGETKF_computeWeights(dy.cast<float>(), smf * Yc, smf * Yb, *this->R_,
+                                letkfMode_ ? 1.0f : infl, useSVD_, wa_, Wa_);
 
   for (size_t itime = 0; itime < bkg_pert.time_size(); ++itime) {
     Eigen::MatrixXd Xb;
@@ -1872,8 +1956,8 @@ void DeterministicGETKF<MODEL, OBS>::sdlUpdate(const IncrementSet_ & bkg_pert,
       // band by band: Xa_g = X_g + Z_g Wa, posterior inflation of band g, Xa = sum_g Xa_g;
       // xa = sum_g Z_g wa (= Xc wa). Residual: X_res = Xb - sum_b X_b,
       // Z_res = E o Xb - sum_b E o X_b.
-      const Eigen::MatrixXd Wd = Wa_.cast<double>();
-      const Eigen::VectorXd wd = wa_.cast<double>();
+      const Eigen::MatrixXd Wd = sm * Wa_.cast<double>();
+      const Eigen::VectorXd wd = sm * wa_.cast<double>();
       Eigen::MatrixXd Xres = Xb;
       Eigen::MatrixXd Zres = vertloc_.modulateIncrement(bkg_pert, i, itime);
       Eigen::MatrixXd Xa = Eigen::MatrixXd::Zero(Xb.rows(), Xb.cols());
@@ -1893,21 +1977,22 @@ void DeterministicGETKF<MODEL, OBS>::sdlUpdate(const IncrementSet_ & bkg_pert,
           }
         }
         xa += Zg * wd;
-        Eigen::MatrixXd Xag = oops::GETKF_updateEnsemblePerturbation(Xg, Zg * Wd);
+        Eigen::MatrixXd Xag = oops::GETKF_updateEnsemblePerturbation(sm * Xg, Zg * Wd);
         oops::ETKF_posteriorInflation(Xg, Xag, bandInfl_[b]);
         Xa += Xag;
       }
       xa += Zres * wd;
-      Eigen::MatrixXd Xar = oops::GETKF_updateEnsemblePerturbation(Xres, Zres * Wd);
+      Eigen::MatrixXd Xar = oops::GETKF_updateEnsemblePerturbation(sm * Xres, Zres * Wd);
       oops::ETKF_posteriorInflation(Xres, Xar, residInfl_);
       Xa += Xar;
       oops::ETKF_updateAnalysis(Xa, xa);
       ana_pert.setEigen(Xa, i, itime);
       continue;
     }
-    const Eigen::MatrixXd Xc = sdlLocalColumns(bkg_pert, i, itime);
+    const Eigen::MatrixXd Xc = sm * sdlLocalColumns(bkg_pert, i, itime);
     const Eigen::VectorXd xa = oops::ETKF_updateEnsembleMean(Xc, wa_.cast<double>());
-    Eigen::MatrixXd Xa = oops::GETKF_updateEnsemblePerturbation(Xb, Xc * Wa_.cast<double>());
+    Eigen::MatrixXd Xa = oops::GETKF_updateEnsemblePerturbation(sm * Xb,
+                                                                Xc * Wa_.cast<double>());
     oops::ETKF_posteriorInflation(Xb, Xa, this->inflopt_);
     oops::ETKF_updateAnalysis(Xa, xa);
     ana_pert.setEigen(Xa, i, itime);
