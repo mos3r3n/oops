@@ -133,6 +133,11 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
     }
   }
 
+  /// Whole local update. With "hybrid.static localization method" the static and ensemble
+  /// parts get their own observation localization (see twoLocalizationUpdate); otherwise the
+  /// common update of LocalEnsembleSolver.
+  void measurementUpdate(const IncrementSet_ &, IncrementSet_ &) override;
+
   /// entire KF update (computeWeights+applyWeights) for a grid point GeometryIterator_
   void measurementUpdate(const Eigen::VectorXd &,
                          const ObsErrors_ &,
@@ -170,6 +175,8 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   double colScaleDyn_ = 1.0;                  ///< sqrt(alpha)
   double colScaleStatic_ = 0.0;               ///< sqrt((1-alpha) f_s (k-1)/(N_s-1))
   bool pertUpdateHybrid_ = false;             ///< members updated with the hybrid gain
+  std::string staticLocMethod_;               ///< "", "Z" or "R": own obs loc. for static part
+  std::unique_ptr<ObsLocalizations_> staticObsloc_;  ///< "static obs localizations"
   bool staticSubset_ = false;                 ///< staticPert_ holds staticVars_ only
   Variables staticVars_;                      ///< variables with static perturbations
   std::unique_ptr<IncrementSet_> staticPert_;  ///< static anomalies (unscaled)
@@ -197,6 +204,13 @@ class DeterministicGETKF : public LocalEnsembleSolver<MODEL, OBS> {
   /// if "modulate static members"
   Eigen::MatrixXd staticLocal(const IncrementSet_ & bkg, const GeometryIterator_ & i,
                               size_t itime) const;
+  /// Hybrid, two localizations: local update at grid point \p i
+  void twoLocalizationUpdate(const IncrementSet_ & bkg_pert, IncrementSet_ & ana_pert,
+                             const GeometryIterator_ & i);
+  /// Localization weights \p w on the observations selected by \p support (packEigen order),
+  /// 0 where \p w has none; \p nmatched / \p nw: weights of \p w inside the support / in all
+  Eigen::VectorXd alignLocalization(const Departures_ & w, const Departures_ & support,
+                                    size_t & nmatched, size_t & nw) const;
   /// Hybrid: vertical localization used to modulate the static members
   const VerticalLocEV_ & staticVertLoc() const {return vertlocStatic_ ? *vertlocStatic_ : vertloc_;}
   /// Hybrid: static anomaly \p js on the increment variables (zero where no static field)
@@ -347,6 +361,17 @@ DeterministicGETKF<MODEL, OBS>::DeterministicGETKF(ObsSpaces_ & obspaces,
                             "`hybrid`", Here());
     }
     pertUpdateHybrid_ = (pupd == "hybrid");
+    // Separate observation localization for the static part ("static obs localizations" in
+    // each observer; default: the same as "obs localizations"):
+    //  Z: attenuation of the obs-space perturbations by each part's weights (Kotsuki et al.
+    //     2022), R unlocalized;
+    //  R: R-localization with the static weights, ensemble obs-space perturbations further
+    //     attenuated by sqrt(f_ens / f_static) (static localization must be the broader one).
+    staticLocMethod_ = hybConf_.getString("static localization method", "");
+    if (!staticLocMethod_.empty() && staticLocMethod_ != "Z" && staticLocMethod_ != "R") {
+      throw eckit::BadValue("local ensemble DA.hybrid.static localization method must be Z or R",
+                            Here());
+    }
   }
   Log::trace() << "DeterministicGETKF<MODEL, OBS>::create done" << std::endl;
 }
@@ -1167,6 +1192,164 @@ void DeterministicGETKF<MODEL, OBS>::measurementUpdate(const Eigen::VectorXd & l
   this->applyWeights(bkg_pert, ana_pert, i);
 }
 
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+Eigen::VectorXd DeterministicGETKF<MODEL, OBS>::alignLocalization(const Departures_ & w,
+                                                                  const Departures_ & support,
+                                                                  size_t & nmatched,
+                                                                  size_t & nw) const {
+  const std::vector<std::vector<size_t>> idxS = support.maskAndSerialIndices(support);
+  const std::vector<std::vector<size_t>> idxW = w.maskAndSerialIndices(w);
+  const Eigen::VectorXd vw = w.packEigen(w);
+  size_t ntot = 0;
+  for (const auto & v : idxS) ntot += v.size();
+  Eigen::VectorXd out = Eigen::VectorXd::Zero(ntot);
+  nmatched = 0;
+  nw = vw.size();
+  size_t io = 0, offW = 0;
+  for (size_t jj = 0; jj < idxS.size(); ++jj) {
+    const std::vector<size_t> & is = idxS[jj];
+    const std::vector<size_t> & iw = idxW[jj];
+    size_t b = 0;
+    for (size_t a = 0; a < is.size(); ++a, ++io) {
+      while (b < iw.size() && iw[b] < is[a]) ++b;
+      if (b < iw.size() && iw[b] == is[a]) {
+        out[io] = vw[offW + b];
+        ++nmatched;
+      }
+    }
+    offW += iw.size();
+  }
+  return out;
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void DeterministicGETKF<MODEL, OBS>::measurementUpdate(const IncrementSet_ & bkg_pert,
+                                                       IncrementSet_ & ana_pert) {
+  if (!hybrid_ || staticLocMethod_.empty()) {
+    LocalEnsembleSolver<MODEL, OBS>::measurementUpdate(bkg_pert, ana_pert);
+    return;
+  }
+  if (this->useNergerRegulation()) {
+    throw eckit::NotImplemented("hybrid.static localization method with Nerger regulation",
+                                Here());
+  }
+  this->checkObsSpaceFinite();
+  this->prepareUpdate();
+  ASSERT(hybridActive_);
+  // static localizations: "static obs localizations" of each observer, else its
+  // "obs localizations"
+  std::vector<eckit::LocalConfiguration> obsconfs = this->observersconf_.getSubConfigurations();
+  for (eckit::LocalConfiguration & oc : obsconfs) {
+    if (oc.has("static obs localizations")) {
+      oc.set("obs localizations", oc.getSubConfigurations("static obs localizations"));
+    }
+  }
+  eckit::LocalConfiguration wrap;
+  wrap.set("observers", obsconfs);
+  const eckit::LocalConfiguration staticObsConf(wrap, "observers");
+  staticObsloc_ = std::make_unique<ObsLocalizations_>(staticObsConf, this->obspaces_);
+  Log::info() << "DeterministicGETKF hybrid: separate static obs localization, method "
+              << staticLocMethod_ << std::endl;
+
+  for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
+    this->twoLocalizationUpdate(bkg_pert, ana_pert, i);
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void DeterministicGETKF<MODEL, OBS>::twoLocalizationUpdate(const IncrementSet_ & bkg_pert,
+                                                           IncrementSet_ & ana_pert,
+                                                           const GeometryIterator_ & i) {
+  // localization weights of both parts (missing outside each localization)
+  Departures_ locE(this->obspaces_);
+  locE.ones();
+  this->obsloc().computeLocalization(i, locE);
+  this->applyAssimilatedMask(locE);
+  Departures_ locS(this->obspaces_);
+  locS.ones();
+  staticObsloc_->computeLocalization(i, locS);
+  this->applyAssimilatedMask(locS);
+
+  // local observations: those of the broader localization, which must contain the other
+  size_t nmE = 0, nE = 0, nmS = 0, nS = 0;
+  const Eigen::VectorXd fEonS = alignLocalization(locE, locS, nmE, nE);
+  const Departures_ * support = &locS;
+  Eigen::VectorXd fE, fS;
+  if (nmE == nE) {
+    fE = fEonS;
+    fS = locS.packEigen(locS);
+  } else {
+    const Eigen::VectorXd fSonE = alignLocalization(locS, locE, nmS, nS);
+    if (nmS != nS) {
+      throw eckit::BadValue("hybrid: the static and ensemble obs localizations must be nested "
+                            "(one must contain all observations of the other)", Here());
+    }
+    if (staticLocMethod_ == "R") {
+      throw eckit::BadValue("hybrid.static localization method R needs the static obs "
+                            "localization to be at least as broad as the ensemble one", Here());
+    }
+    support = &locE;
+    fE = locE.packEigen(locE);
+    fS = fSonE;
+  }
+  const Eigen::VectorXd dy = this->omb_.packEigen(*support);
+  if (dy.size() == 0) {
+    this->copyLocalIncrement(bkg_pert, i, ana_pert);
+    return;
+  }
+  ASSERT(fE.size() == dy.size() && fS.size() == dy.size());
+  const Eigen::MatrixXf Yb = this->Yb_->packEigen(*support);
+  const Eigen::MatrixXf HZ = this->HZb_->packEigen(*support);
+  const Eigen::MatrixXf HXs = HXs_->packEigen(*support);
+
+  // obs-space perturbations of both parts with their localization; R for the mean
+  Eigen::RowVectorXf wE(dy.size()), wS(dy.size());
+  Departures_ locR(*support);
+  if (staticLocMethod_ == "Z") {
+    wE = fE.cast<float>().transpose();
+    wS = fS.cast<float>().transpose();
+    locR.ones();
+    locR.mask(*support);              // unlocalized R on the local observations
+  } else {
+    for (Eigen::Index j = 0; j < dy.size(); ++j) {
+      wE[j] = fS[j] > 0.0 ? static_cast<float>(std::sqrt(fE[j] / fS[j])) : 0.0f;
+    }
+    wS.setOnes();                     // R-localization with the static weights
+  }
+  this->R_->localize(locR);
+  Eigen::MatrixXf Yc(HZ.rows() + HXs.rows(), HZ.cols());
+  Yc << ((static_cast<float>(colScaleDyn_) * HZ).array().rowwise() * wE.array()).matrix(),
+        ((static_cast<float>(colScaleStatic_) * HXs).array().rowwise() * wS.array()).matrix();
+
+  if (pertUpdateHybrid_) {
+    // mean and members with the hybrid gain (R as above; YbOrig as the innovations)
+    oops::detGETKF_computeWeights(dy.cast<float>(), Yc, Yb, *this->R_, 1.0f, useSVD_,
+                                  wa_, Wa_);
+  } else {
+    wa_ = hybridMeanWeights(dy, Yc, *this->R_);
+    // members: plain GETKF with the ensemble R-localization
+    const Eigen::VectorXd dyE = this->omb_.packEigen(locE);
+    if (dyE.size() == 0) {
+      Wa_ = Eigen::MatrixXf::Zero(nanal_, nens_);
+    } else {
+      Departures_ locEr(locE);
+      this->R_->localize(locEr);
+      Eigen::VectorXf waDyn;
+      const float infl = this->inflopt_.getFloat("mult", 1.0);
+      oops::detGETKF_computeWeights(dyE.cast<float>(), this->HZb_->packEigen(locE),
+                                    this->Yb_->packEigen(locE), *this->R_, infl, useSVD_,
+                                    waDyn, Wa_);
+    }
+  }
+  this->applyWeights(bkg_pert, ana_pert, i);
+}
 
 }  // namespace oops
 #endif  // OOPS_ASSIMILATION_GETKFSOLVER_H_

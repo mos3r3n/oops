@@ -104,3 +104,10 @@ local ensemble DA:
   e.g. to check it reproduces the GETKF. `weight` <= 0 is an error.
 * `minimum weight` (default 0.1, in (0, 1)): lower bound of alpha. `weight` below it is an
   error; a smaller prior read from `weight file`, and the adaptive estimate, are raised to it.
+* Separate observation localization for the static part: `hybrid.static localization method:
+  Z | R` with `static obs localizations` in each observer (default: its `obs localizations`).
+  `Z` attenuates the obs-space perturbations of each part by its own weights with R
+  unlocalized (Kotsuki et al. 2022); `R` uses R-localization with the static weights and
+  attenuates the ensemble obs-space perturbations by sqrt(f_ens/f_static) (needs the static
+  localization at least as broad). The two localizations must be nested. The members are
+  updated with the ensemble localization (`perturbation update: ensemble`).
