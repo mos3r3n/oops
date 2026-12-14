@@ -118,3 +118,7 @@ local ensemble DA:
 * `vertical localization.normalize level variances: true` (also in `static vertical
   localization`) rescales the truncated eigenvectors so that the localization has unit
   variance on every level; the truncation itself preserves only the trace.
+* With `perturbation update: hybrid` the members are the inflated prior perturbations
+  sqrt(m) X_b updated with the reduced gain of P_hyb (as in Lei, Wang and Tan 2021). With
+  `ensemble` the members follow the upstream GETKF, which uses m in the gain but does not
+  inflate the members themselves.

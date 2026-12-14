@@ -1130,8 +1130,12 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridWeights(const Eigen::VectorXd 
   Eigen::MatrixXf Yc(HZ.rows() + HXs.rows(), HZ.cols());
   Yc << static_cast<float>(colScaleDyn_) * HZ, static_cast<float>(colScaleStatic_) * HXs;
   if (pertUpdateHybrid_) {
-    // hybrid reduced gain for the members; inflation is already in the dynamic columns
-    oops::detGETKF_computeWeights(dy.cast<float>(), Yc, YbOrig, R, 1.0f, useSVD_, wa_, Wa_);
+    // hybrid reduced gain for the members (Lei, Wang and Tan 2021): the members are the
+    // inflated prior perturbations sqrt(m) X_b, updated with the reduced gain of P_hyb; m is
+    // already in the dynamic columns of Yc
+    const float sm = std::sqrt(this->inflopt_.getFloat("mult", 1.0));
+    oops::detGETKF_computeWeights(dy.cast<float>(), Yc, sm * YbOrig, R, 1.0f, useSVD_,
+                                  wa_, Wa_);
   } else {
     // mean: hybrid gain (Cholesky, no eigendecomposition of the augmented matrix);
     // members: the standard GETKF perturbation update with the dynamic ensemble only
@@ -1164,7 +1168,8 @@ void DeterministicGETKF<MODEL, OBS>::applyWeights(const IncrementSet_ & bkg_pert
       Xc << colScaleDyn_ * Xdyn, colScaleStatic_ * Xs;
       const Eigen::VectorXd xa = oops::ETKF_updateEnsembleMean(Xc, wa_.cast<double>());
       Eigen::MatrixXd Xa = pertUpdateHybrid_
-        ? oops::GETKF_updateEnsemblePerturbation(Xb, Xc * Wa_.cast<double>())
+        ? oops::GETKF_updateEnsemblePerturbation(
+              std::sqrt(this->inflopt_.getDouble("mult", 1.0)) * Xb, Xc * Wa_.cast<double>())
         : oops::GETKF_updateEnsemblePerturbation(Xb, Xdyn * Wa_.cast<double>());
       oops::ETKF_posteriorInflation(Xb, Xa, this->inflopt_);
       oops::ETKF_updateAnalysis(Xa, xa);
@@ -1348,7 +1353,8 @@ void DeterministicGETKF<MODEL, OBS>::twoLocalizationUpdate(const IncrementSet_ &
 
   if (pertUpdateHybrid_) {
     // mean and members with the hybrid gain (R as above; YbOrig as the innovations)
-    oops::detGETKF_computeWeights(dy.cast<float>(), Yc, Yb, *this->R_, 1.0f, useSVD_,
+    const float sm = std::sqrt(this->inflopt_.getFloat("mult", 1.0));
+    oops::detGETKF_computeWeights(dy.cast<float>(), Yc, sm * Yb, *this->R_, 1.0f, useSVD_,
                                   wa_, Wa_);
   } else {
     wa_ = hybridMeanWeights(dy, Yc, *this->R_);
