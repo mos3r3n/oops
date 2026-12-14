@@ -126,6 +126,13 @@ template<typename MODEL>
       // every level (diag C = 1). The truncation above preserves only the trace, so single
       // levels, often the lowest ones, can get variances well away from 1, which scales the
       // ensemble (or static) variance seen by observations at those levels.
+      {
+        const Eigen::VectorXd diag = Evecs_.rowwise().squaredNorm();
+        Eigen::Index jmin, jmax;
+        Log::info() << "VerticalLocEV: localization variance per level after truncation: min "
+                    << diag.minCoeff(&jmin) << " (level " << jmin + 1 << "), max "
+                    << diag.maxCoeff(&jmax) << " (level " << jmax + 1 << ")" << std::endl;
+      }
       if (conf.getBool("normalize level variances", false)) {
         for (Eigen::Index jl = 0; jl < Evecs_.rows(); ++jl) {
           const double nrm = Evecs_.row(jl).norm();
