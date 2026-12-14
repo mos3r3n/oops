@@ -111,3 +111,10 @@ local ensemble DA:
   attenuates the ensemble obs-space perturbations by sqrt(f_ens/f_static) (needs the static
   localization at least as broad). The two localizations must be nested. The members are
   updated with the ensemble localization (`perturbation update: ensemble`).
+* `hybrid.estimation variances: update` (default) estimates f_s and alpha from the variances of
+  the columns the update uses (vertically modulated HZb for the ensemble, the static columns as
+  used), so both parts are on the same basis; `members` uses the raw member perturbations Yb for
+  the ensemble (previous behaviour).
+* `vertical localization.normalize level variances: true` (also in `static vertical
+  localization`) rescales the truncated eigenvectors so that the localization has unit
+  variance on every level; the truncation itself preserves only the trace.

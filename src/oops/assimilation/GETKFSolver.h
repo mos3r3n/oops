@@ -581,12 +581,30 @@ void DeterministicGETKF<MODEL, OBS>::computeHybridCoefficients() {
   d2 *= this->omb_;
   Departures_ so2(this->R_->inverseVariance());     // obs error variance
   so2.invert();
+  // Variances of H(x) for both parts on the same basis. "update" (default): the columns the
+  // update uses, i.e. the vertically modulated ensemble HZb (and the static columns, modulated
+  // if the static part is), so the estimates match the covariance actually applied, including
+  // the effect of the vertical localization on each obs; "members": raw member perturbations
+  // Yb for the ensemble (the static part still from its columns as used).
+  const std::string vbasis = hybConf_.getString("estimation variances", "update");
+  if (vbasis != "update" && vbasis != "members") {
+    throw eckit::BadValue("local ensemble DA.hybrid.estimation variances must be update or "
+                          "members", Here());
+  }
   Departures_ se2(this->obspaces_);                 // dynamic ensemble variance of H(x)
   se2.zero();
-  for (size_t iens = 0; iens < nens_; ++iens) {
-    Departures_ tmp = this->Yb_->getData(iens);
-    tmp *= this->Yb_->getData(iens);
-    se2 += tmp;
+  if (vbasis == "update") {
+    for (size_t ii = 0; ii < nanal_; ++ii) {
+      Departures_ tmp = HZb_->getData(ii);
+      tmp *= HZb_->getData(ii);
+      se2 += tmp;
+    }
+  } else {
+    for (size_t iens = 0; iens < nens_; ++iens) {
+      Departures_ tmp = this->Yb_->getData(iens);
+      tmp *= this->Yb_->getData(iens);
+      se2 += tmp;
+    }
   }
   // as used in the update: prior multiplicative inflation applies to the dynamic part only
   se2 *= this->inflopt_.getDouble("mult", 1.0) / (nens_ - 1.0);

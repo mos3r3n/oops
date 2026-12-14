@@ -122,6 +122,18 @@ template<typename MODEL>
       // compute truncated correlation matrix
       computeCorrMatrixEvec(cov);
       neig_ = truncateEvecs();
+      // Optionally rescale each level so that the truncated localization has unit variance on
+      // every level (diag C = 1). The truncation above preserves only the trace, so single
+      // levels, often the lowest ones, can get variances well away from 1, which scales the
+      // ensemble (or static) variance seen by observations at those levels.
+      if (conf.getBool("normalize level variances", false)) {
+        for (Eigen::Index jl = 0; jl < Evecs_.rows(); ++jl) {
+          const double nrm = Evecs_.row(jl).norm();
+          if (nrm > 0.0) Evecs_.row(jl) /= nrm;
+        }
+        Log::info() << "VerticalLocEV: localization variances normalized to 1 on every level"
+                    << std::endl;
+      }
       // convert EVs to 3D if needed
       if (EVsStoredAs3D_) {
         std::vector<util::DateTime> times{x.validTime()};
