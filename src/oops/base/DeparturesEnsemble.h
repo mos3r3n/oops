@@ -12,6 +12,7 @@
 #include <memory>
 #include <vector>
 
+#include "eckit/exception/Exceptions.h"
 #include "oops/base/Departures.h"
 #include "oops/base/ObsSpaces.h"
 #include "oops/interface/ObsDataVector.h"
@@ -37,6 +38,12 @@ template<typename OBS> class DeparturesEnsemble {
 
   /// pack ensemble of dep. as contiguous block of memory for a given localization
   Eigen::MatrixXf packEigen(const Departures_ &);
+  /// pack the observations of \p indices (serial indices per obs space, as from
+  /// Departures::maskAndSerialIndices); several ensembles packed for the same local
+  /// observations can share one set of indices
+  Eigen::MatrixXf packEigen(const std::vector<std::vector<size_t>> & indices) const;
+  /// no NaN or Inf in the values held on this task (missing values are finite)
+  bool allFinite() const {return ensemblePerturbs_.allFinite();}
 
   /// getData: get data of imem-th member in ensemblePerturbs_ and store in a Departures
   /// setData: set data of imem-th member in ensemblePerturbs_ from a Departures
@@ -80,8 +87,13 @@ DeparturesEnsemble<OBS>::DeparturesEnsemble(const ObsSpaces_ & obsdb, const size
 // -----------------------------------------------------------------------------
 template<typename OBS>
 Eigen::MatrixXf DeparturesEnsemble<OBS>::packEigen(const Departures_ & mask) {
-  std::vector<std::vector<size_t>> indices = this->getData(0).maskAndSerialIndices(mask);
-
+  return packEigen(this->getData(0).maskAndSerialIndices(mask));
+}
+// -----------------------------------------------------------------------------
+template<typename OBS>
+Eigen::MatrixXf DeparturesEnsemble<OBS>::packEigen(
+    const std::vector<std::vector<size_t>> & indices) const {
+  ASSERT(indices.size() == serialSizes_.size());
   size_t myNobs = 0;
   for (size_t ii = 0; ii != indices.size(); ++ii) {
       myNobs += indices[ii].size();

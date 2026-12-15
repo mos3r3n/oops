@@ -197,8 +197,10 @@ void DeterministicGETKF<MODEL, OBS>::measurementUpdate(const Eigen::VectorXd & l
     this->hybridLocalUpdate(local_omb_vec, R, locvector, bkg_pert, i, ana_pert);
     return;
   }
-  const Eigen::MatrixXf local_Yb_mat_f = (this->Yb_)->packEigen(locvector);
-  const Eigen::MatrixXf local_HZ_mat_f = (this->HZb_)->packEigen(locvector);
+  // local observations once, shared by both packs
+  const std::vector<std::vector<size_t>> idx = locvector.maskAndSerialIndices(locvector);
+  const Eigen::MatrixXf local_Yb_mat_f = (this->Yb_)->packEigen(idx);
+  const Eigen::MatrixXf local_HZ_mat_f = (this->HZb_)->packEigen(idx);
   this->computeWeights(local_omb_vec, local_HZ_mat_f, local_Yb_mat_f, R);
   this->applyWeights(bkg_pert, ana_pert, i);
 }

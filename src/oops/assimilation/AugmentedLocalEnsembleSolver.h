@@ -162,10 +162,13 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   /// Also check the column (modulated, static and band) H(x) perturbations for non-finite values
   void checkObsSpaceFinite() const override {
     LocalEnsembleSolver<MODEL, OBS>::checkObsSpaceFinite();
+    // each task checks its values, then one reduction per ensemble of columns (not one global
+    // dot product per column and obs space)
     for (const auto & col : columnPerturbations()) {
-      for (size_t jc = 0; jc < col.first->size(); ++jc) {
-        this->checkFiniteDepartures(col.first->getData(jc), col.second + ", column " +
-                                    std::to_string(jc + 1));
+      int bad = col.first->allFinite() ? 0 : 1;
+      this->geometry_.getComm().allReduceInPlace(bad, eckit::mpi::sum());
+      if (bad > 0) {
+        throw eckit::BadValue("AugmentedLocalEnsembleSolver: non-finite " + col.second, Here());
       }
     }
   }
@@ -331,11 +334,13 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   /// their (assimilated) observations, returned with rho_max = max_g rho_g as values. \p a[g]:
   /// weights of group g on these observations (packEigen order), rho_g for "Z" (Kotsuki et al.
   /// 2022, R unlocalized) or sqrt(rho_g / rho_max) for "R" (R localized with rho_max, so each
-  /// group's effective localization is rho_g); R_ is localized accordingly.
+  /// group's effective localization is rho_g); R_ is localized accordingly. \p idx: the local
+  /// observations as serial indices, for DeparturesEnsemble::packEigen (computed once).
   Departures_ localGroups(const GeometryIterator_ & i,
                           const std::vector<const ObsLocalizations_ *> & locs,
                           const std::vector<const std::vector<bool> *> & used,
-                          const std::string & method, std::vector<Eigen::RowVectorXf> & a);
+                          const std::string & method, std::vector<Eigen::RowVectorXf> & a,
+                          std::vector<std::vector<size_t>> & idx);
   /// SDL: read the band members/perturbations (anomalies about the band mean)
   void readBands();
   /// SDL: observe the modulated bands of member \p iens with \p observe(dz, out) and subtract
@@ -1612,9 +1617,11 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::hybridLocalUpdate(
     const Eigen::VectorXd & local_omb_vec, const ObsErrors_ & R, const Departures_ & locvector,
     const IncrementSet_ & bkg_pert, const GeometryIterator_ & i, IncrementSet_ & ana_pert) {
   ASSERT(hybridActive_);
-  const Eigen::MatrixXf local_Yb_mat_f = (this->Yb_)->packEigen(locvector);
-  const Eigen::MatrixXf local_HZ_mat_f = (this->HZb_)->packEigen(locvector);
-  const Eigen::MatrixXf local_HXs_mat_f = HXs_->packEigen(locvector);
+  // local observations once, shared by the three packs
+  const std::vector<std::vector<size_t>> idx = locvector.maskAndSerialIndices(locvector);
+  const Eigen::MatrixXf local_Yb_mat_f = (this->Yb_)->packEigen(idx);
+  const Eigen::MatrixXf local_HZ_mat_f = (this->HZb_)->packEigen(idx);
+  const Eigen::MatrixXf local_HXs_mat_f = HXs_->packEigen(idx);
   this->computeHybridWeights(local_omb_vec, local_HZ_mat_f, local_HXs_mat_f, local_Yb_mat_f, R);
   this->applyHybridWeights(bkg_pert, ana_pert, i);
 }
@@ -1653,7 +1660,7 @@ template <typename MODEL, typename OBS>
 Departures<OBS> AugmentedLocalEnsembleSolver<MODEL, OBS>::localGroups(
     const GeometryIterator_ & i, const std::vector<const ObsLocalizations_ *> & locs,
     const std::vector<const std::vector<bool> *> & used, const std::string & method,
-    std::vector<Eigen::RowVectorXf> & a) {
+    std::vector<Eigen::RowVectorXf> & a, std::vector<std::vector<size_t>> & idx) {
   ASSERT(locs.size() == used.size());
   const double miss = util::missingValue<double>();
   const size_t ng = locs.size();
@@ -1686,22 +1693,30 @@ Departures<OBS> AugmentedLocalEnsembleSolver<MODEL, OBS>::localGroups(
     if (rmax[n] != miss) ++nlocal;
   }
   Departures_ support(this->obspaces_);
-  size_t idx = 0;
-  for (size_t jj = 0; jj < support.size(); ++jj) support[jj].deserialize(rmax, idx);
+  size_t is = 0;
+  for (size_t jj = 0; jj < support.size(); ++jj) support[jj].deserialize(rmax, is);
   a.clear();
+  idx.clear();
   if (nlocal == 0) return support;
-  // weights of each group on the local observations (packEigen order), 0 where it has none
-  for (size_t g = 0; g < ng; ++g) {
-    std::vector<double> v(ntot, miss);
-    for (size_t n = 0; n < ntot; ++n) {
-      if (rmax[n] == miss) continue;
-      const double rho = (w[g][n] == miss) ? 0.0 : w[g][n];
-      v[n] = (method == "Z") ? rho : (rmax[n] > 0.0 ? std::sqrt(rho / rmax[n]) : 0.0);
+  // local observations as serial indices per obs space (the packEigen order, shared by every
+  // ensemble packed at this grid point), and the weights of each group on them (0 where none)
+  idx = support.maskAndSerialIndices(support);
+  const std::vector<size_t> sizes = support.serialSizes();
+  size_t nidx = 0;
+  for (const auto & v : idx) nidx += v.size();
+  a.assign(ng, Eigen::RowVectorXf(nidx));
+  size_t col = 0, offset = 0;
+  for (size_t jj = 0; jj < idx.size(); ++jj) {
+    for (const size_t k : idx[jj]) {
+      const size_t n = offset + k;
+      for (size_t g = 0; g < ng; ++g) {
+        const double rho = (w[g][n] == miss) ? 0.0 : w[g][n];
+        a[g][col] = static_cast<float>((method == "Z") ? rho
+                    : (rmax[n] > 0.0 ? std::sqrt(rho / rmax[n]) : 0.0));
+      }
+      ++col;
     }
-    Departures_ dv(this->obspaces_);
-    size_t iv = 0;
-    for (size_t jj = 0; jj < dv.size(); ++jj) dv[jj].deserialize(v, iv);
-    a.push_back(dv.packEigen(support).cast<float>().transpose());
+    offset += sizes[jj];
   }
   // R: unlocalized (Z) or localized with rho_max (R)
   Departures_ locR(support);
@@ -1769,16 +1784,18 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::twoLocalizationUpdate(const Incre
   // local observations: the union of both localizations, weights a[0] (ensemble), a[1]
   // (static); R localized for the method (Z: unlocalized, R: with max(rho_e, rho_s))
   std::vector<Eigen::RowVectorXf> a;
+  std::vector<std::vector<size_t>> idx;
   const Departures_ support = localGroups(i, {&this->obsloc(), staticObsloc_.get()},
-                                          {nullptr, &staticUsed_}, staticLocMethod_, a);
+                                          {nullptr, &staticUsed_}, staticLocMethod_, a, idx);
   const Eigen::VectorXd dy = this->omb_.packEigen(support);
   if (dy.size() == 0) {
     this->copyLocalIncrement(bkg_pert, i, ana_pert);
     return;
   }
-  const Eigen::MatrixXf Yb = this->Yb_->packEigen(support);
-  const Eigen::MatrixXf HZ = this->HZb_->packEigen(support);
-  const Eigen::MatrixXf HXs = HXs_->packEigen(support);
+  ASSERT(static_cast<size_t>(dy.size()) == static_cast<size_t>(a[0].size()));
+  const Eigen::MatrixXf Yb = this->Yb_->packEigen(idx);
+  const Eigen::MatrixXf HZ = this->HZb_->packEigen(idx);
+  const Eigen::MatrixXf HXs = HXs_->packEigen(idx);
   Eigen::MatrixXf Yc(HZ.rows() + HXs.rows(), HZ.cols());
   Yc << ((static_cast<float>(colScaleDyn_) * HZ).array().rowwise() * a[0].array()).matrix(),
         ((static_cast<float>(colScaleStatic_) * HXs).array().rowwise() * a[1].array()).matrix();
@@ -1797,7 +1814,8 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::twoLocalizationUpdate(const Incre
       Departures_ locEr(locE);
       this->R_->localize(locEr);
       Eigen::VectorXf waDyn;
-      columnWeights(dyE, this->HZb_->packEigen(locE), this->Yb_->packEigen(locE), *this->R_,
+      const std::vector<std::vector<size_t>> idxE = locE.maskAndSerialIndices(locE);
+      columnWeights(dyE, this->HZb_->packEigen(idxE), this->Yb_->packEigen(idxE), *this->R_,
                     waDyn);
     }
   }
@@ -1846,18 +1864,20 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::sdlUpdate(const IncrementSet_ & b
     used.push_back(&bandUsed_[b]);
   }
   std::vector<Eigen::RowVectorXf> a;
-  const Departures_ support = localGroups(i, locs, used, sdlMethod_, a);
+  std::vector<std::vector<size_t>> idx;
+  const Departures_ support = localGroups(i, locs, used, sdlMethod_, a, idx);
   const Eigen::VectorXd dy = this->omb_.packEigen(support);
   if (dy.size() == 0) {
     this->copyLocalIncrement(bkg_pert, i, ana_pert);
     return;
   }
+  ASSERT(static_cast<size_t>(dy.size()) == static_cast<size_t>(a[0].size()));
 
   // summed obs-space columns  y_jk = a_res o H(E_k o x_res,j) + sum_b a_b o H(E_bk o x_bj)
-  const Eigen::MatrixXf HZres = this->HZb_->packEigen(support);
+  const Eigen::MatrixXf HZres = this->HZb_->packEigen(idx);
   Eigen::MatrixXf Yc = (HZres.array().rowwise() * a[0].array()).matrix();
   for (size_t b = 0; b < nb; ++b) {
-    const Eigen::MatrixXf HZ = HZband_[b]->packEigen(support);
+    const Eigen::MatrixXf HZ = HZband_[b]->packEigen(idx);
     const size_t nbe = bandNeig_[b];
     for (size_t iens = 0; iens < nens_; ++iens) {
       for (size_t ieig = 0; ieig < nbe; ++ieig) {
@@ -1866,7 +1886,7 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::sdlUpdate(const IncrementSet_ & b
       }
     }
   }
-  const Eigen::MatrixXf Yb = this->Yb_->packEigen(support);
+  const Eigen::MatrixXf Yb = this->Yb_->packEigen(idx);
   // GETKF/LETKF weights with the summed columns (eigenproblem of size neig*k, as without SDL);
   // with the inflated member update (LETKF) sm = sqrt(mult) also scales the model-space columns
   columnWeights(dy, Yc, Yb, *this->R_, wa_);

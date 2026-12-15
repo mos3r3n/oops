@@ -265,3 +265,15 @@ validation with the extensions.
 * Only the members the derived solvers use are protected (`Wa_`, `wa_`, `nens_`, `vertloc_`,
   `neig_`, `nanal_`, `useSVD_`, `HZb_`, `hybridActive`, `hybridLocalUpdate`); the hybrid and
   SDL state is private.
+
+## Efficiency notes (2026-12-15)
+
+* `DeparturesEnsemble::packEigen(indices)`: packs the local observations from serial indices
+  computed once per grid point (`Departures::maskAndSerialIndices`), shared by every ensemble
+  packed there (Yb, modulated, static, bands). The mask form deserializes the whole first
+  column on each call, i.e. one O(local task observations) pass per pack; it now calls the
+  index form.
+* `localGroups` takes the group weights straight from the serialized localizations at those
+  indices (no Departures per group and grid point).
+* Finite checks of the column ensembles: each task checks its values (`allFinite`), one
+  reduction per ensemble instead of one global dot product per column and obs space.
