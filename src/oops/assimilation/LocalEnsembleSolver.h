@@ -14,6 +14,7 @@
 #include <cmath>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -22,6 +23,7 @@
 #include "eckit/config/Configuration.h"
 #include "eckit/config/LocalConfiguration.h"
 #include "eckit/exception/Exceptions.h"
+#include "eckit/mpi/Comm.h"
 #include "oops/assimilation/LocalObservations.h"
 #include "oops/assimilation/SubensembleSplitter.h"
 #include "oops/base/Departures.h"
@@ -230,6 +232,22 @@ class LocalEnsembleSolver {
   LocalObservations gatherLocal(const std::vector<std::vector<size_t>> & idx,
                                 const std::vector<std::vector<double>> & rhoR) const;
 
+  // ---- local observation selection ("local ensemble DA.local observation selection") ----
+  std::string selCriterion_;                  ///< "" (none), "localization" or "spread"
+  size_t selMax_ = 0;                         ///< "max nobs" per grid point (0: no limit)
+  std::vector<size_t> selMaxSpace_;           ///< [obs space] "max nobs per obs space" (0: none)
+  size_t selPoints_ = 0, selBefore_ = 0, selAfter_ = 0;  ///< statistics
+  /// Keep at most "max nobs" local observations (and at most "max nobs per obs space" of each
+  /// obs space), the highest ranked by the criterion: "localization" the localization weight
+  /// rho (ECMWF, Hamrud et al. 2015), "spread" the ensemble variance of H(x) over the localized
+  /// obs error variance, sum_j Yb_j^2 rho / sigma_o^2 (the observations that reduce
+  /// tr(P_a) most in ensemble space; Navarro, Buehner and Bedard, ECCC). Returns false (lo
+  /// unchanged) when nothing is removed, else the kept positions (increasing) in \p keep.
+  /// \p count: include in the statistics
+  bool selectLocal(LocalObservations & lo, std::vector<size_t> & keep, bool count = true);
+  /// Log the selection statistics (all tasks) and reset them
+  void logSelection();
+
   void checkFiniteDepartures(const Departures_ & dep, const std::string & what) const {
     for (size_t jj = 0; jj < dep.size(); ++jj) {
       const double dot = dep[jj].dot_product_with(dep[jj]);   // global: same on all tasks
@@ -356,6 +374,38 @@ LocalEnsembleSolver<MODEL, OBS>::LocalEnsembleSolver(ObsSpaces_ & obspaces,
   useNergerRegulation_ = config.getBool("local ensemble DA.use nerger regulation", false);
   sparseLoc_ = config.getBool("local ensemble DA.sparse localization", false);
   checkSparse_ = config.getBool("local ensemble DA.check sparse localization", false);
+  if (config.has("local ensemble DA.local observation selection")) {
+    const eckit::LocalConfiguration sel(config, "local ensemble DA.local observation selection");
+    selCriterion_ = sel.getString("criterion", "localization");
+    if (selCriterion_ != "localization" && selCriterion_ != "spread") {
+      throw eckit::BadValue("local observation selection.criterion must be localization or "
+                            "spread", Here());
+    }
+    selMax_ = sel.getUnsigned("max nobs", 0);
+    selMaxSpace_.assign(obspaces_.size(), 0);
+    if (sel.has("max nobs per obs space")) {
+      const eckit::LocalConfiguration per(sel, "max nobs per obs space");
+      for (const std::string & name : per.keys()) {
+        size_t jj = 0;
+        while (jj < obspaces_.size() && obspaces_[jj].obsname() != name) ++jj;
+        if (jj == obspaces_.size()) {
+          throw eckit::BadValue("local observation selection: no obs space named " + name,
+                                Here());
+        }
+        selMaxSpace_[jj] = per.getUnsigned(name);
+      }
+    }
+    if (!sparseLoc_) {
+      throw eckit::BadValue("local observation selection needs `sparse localization: true`",
+                            Here());
+    }
+    if (useNergerRegulation_) {
+      throw eckit::NotImplemented("local observation selection with Nerger regulation", Here());
+    }
+    Log::info() << "Local observation selection: criterion " << selCriterion_ << ", max nobs "
+                << selMax_ << (sel.has("max nobs per obs space") ? ", per obs space limits" : "")
+                << std::endl;
+  }
   if (sparseLoc_) {
     Log::info() << "Sparse localization: local observations from the localizations' sparse "
                 << "form where available" << (checkSparse_ ? ", checked against the dense form"
@@ -459,7 +509,7 @@ void LocalEnsembleSolver<MODEL, OBS>::measurementUpdate
     std::vector<std::vector<double>> rho;
     for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
       localObservations(i, this->obsloc(), nullptr, idx, rho);
-      const LocalObservations lo = gatherLocal(idx, rho);
+      LocalObservations lo = gatherLocal(idx, rho);
       if (checkSparse_) {
         Departures_ locvector(this->obspaces_);
         locvector.ones();
@@ -478,13 +528,21 @@ void LocalEnsembleSolver<MODEL, OBS>::measurementUpdate
                                 std::to_string(dyDense.size()) + " local observations", Here());
         }
       }
+      std::vector<size_t> keep;
+      selectLocal(lo, keep);
       if (lo.size() == 0) {
         this->copyLocalIncrement(bkg_pert, i, ana_pert);
       } else {
         this->sparseLocalUpdate(lo, bkg_pert, i, ana_pert);
       }
     }
+    logSelection();
     return;
+  }
+  if (!selCriterion_.empty()) {
+    throw eckit::NotImplemented("local observation selection needs the sparse local update "
+                                "(deterministic LETKF/GETKF, no Nerger regulation or cross "
+                                "validation)", Here());
   }
   for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
     // create the local subset of observations
@@ -600,6 +658,8 @@ LocalObservations LocalEnsembleSolver<MODEL, OBS>::gatherLocal(
   for (const auto & v : idx) n += v.size();
   lo.dy.resize(n);
   lo.invVar.resize(n);
+  lo.rho.resize(n);
+  lo.ivar0.resize(n);
   size_t col = 0;
   for (size_t jj = 0; jj < idx.size(); ++jj) {
     ASSERT(rhoR[jj].size() == idx[jj].size());
@@ -609,11 +669,86 @@ LocalObservations LocalEnsembleSolver<MODEL, OBS>::gatherLocal(
                               + obspaces_[jj].obsname() + ")", Here());
       }
       lo.dy[col] = ombSerial_[jj][idx[jj][k]];
-      lo.invVar[col] = rhoR[jj][k] * ivarSerial_[jj][idx[jj][k]];
+      lo.ivar0[col] = ivarSerial_[jj][idx[jj][k]];
+      lo.rho[col] = rhoR[jj][k];
+      lo.invVar[col] = rhoR[jj][k] * lo.ivar0[col];
       ++col;
     }
   }
   return lo;
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+bool LocalEnsembleSolver<MODEL, OBS>::selectLocal(LocalObservations & lo,
+                                                  std::vector<size_t> & keep, bool count) {
+  keep.clear();
+  const size_t n = lo.size();
+  if (selCriterion_.empty() || n == 0) return false;
+  if (count) {
+    ++selPoints_;
+    selBefore_ += n;
+  }
+  // is any limit exceeded?
+  bool exceeded = selMax_ > 0 && n > selMax_;
+  for (size_t jj = 0; jj < lo.idx.size() && !exceeded; ++jj) {
+    exceeded = selMaxSpace_[jj] > 0 && lo.idx[jj].size() > selMaxSpace_[jj];
+  }
+  if (!exceeded) {
+    if (count) selAfter_ += n;
+    return false;
+  }
+  // ranking
+  Eigen::VectorXd score;
+  if (selCriterion_ == "localization") {
+    score = lo.rho;
+  } else {
+    const Eigen::MatrixXf Yb = Yb_->packEigen(lo.idx);   // (members, local obs)
+    score = Yb.cast<double>().colwise().squaredNorm().transpose();
+    score.array() *= lo.ivar0.array() * lo.rho.array();
+  }
+  auto byScore = [&score](size_t a, size_t b) {
+    return score[a] > score[b] || (score[a] == score[b] && a < b);
+  };
+  // per obs space limits, then the total limit
+  std::vector<size_t> cand;
+  cand.reserve(n);
+  size_t start = 0;
+  for (size_t jj = 0; jj < lo.idx.size(); ++jj) {
+    const size_t nj = lo.idx[jj].size();
+    std::vector<size_t> pos(nj);
+    std::iota(pos.begin(), pos.end(), start);
+    if (selMaxSpace_[jj] > 0 && nj > selMaxSpace_[jj]) {
+      std::partial_sort(pos.begin(), pos.begin() + selMaxSpace_[jj], pos.end(), byScore);
+      pos.resize(selMaxSpace_[jj]);
+    }
+    cand.insert(cand.end(), pos.begin(), pos.end());
+    start += nj;
+  }
+  if (selMax_ > 0 && cand.size() > selMax_) {
+    std::partial_sort(cand.begin(), cand.begin() + selMax_, cand.end(), byScore);
+    cand.resize(selMax_);
+  }
+  std::sort(cand.begin(), cand.end());
+  keep.swap(cand);
+  lo.subset(keep);
+  if (count) selAfter_ += lo.size();
+  return true;
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void LocalEnsembleSolver<MODEL, OBS>::logSelection() {
+  if (selCriterion_.empty()) return;
+  std::vector<size_t> v{selPoints_, selBefore_, selAfter_};
+  for (size_t & x : v) geometry_.getComm().allReduceInPlace(x, eckit::mpi::sum());
+  Log::info() << "Local observation selection (" << selCriterion_ << "): " << v[0]
+              << " grid points with local observations, mean local observations "
+              << (v[0] > 0 ? static_cast<double>(v[1]) / v[0] : 0.0) << " -> "
+              << (v[0] > 0 ? static_cast<double>(v[2]) / v[0] : 0.0) << std::endl;
+  selPoints_ = selBefore_ = selAfter_ = 0;
 }
 
 // -----------------------------------------------------------------------------

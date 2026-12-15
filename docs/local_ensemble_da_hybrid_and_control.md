@@ -304,3 +304,32 @@ observations)):
   regulation or LETKF cross validation (dense loop), not for the stochastic solvers.
 * `check sparse localization: true` also runs the dense form at every grid point and stops if
   the local observations, innovations or inverse variances differ (for testing; slow).
+
+## Local observation selection (2026-12-15)
+
+Optional (default: all local observations, as before); needs `sparse localization: true`:
+
+```yaml
+local ensemble DA:
+  sparse localization: true
+  local observation selection:
+    criterion: localization      # or spread
+    max nobs: 1500               # per grid point, 0: no total limit
+    max nobs per obs space:      # optional, by obs space name
+      RadarReflectivity: 600
+```
+
+* `localization`: the observations with the largest localization weight rho (horizontal and
+  vertical; ECMWF, Hamrud et al. 2015). With several localizations (scale bands, separate
+  static localization) rho_max.
+* `spread`: the largest sum_j Yb_j^2 rho / sigma_o^2, the ensemble variance of H(x) over the
+  localized obs error variance; for a given number of observations and a diagonal R this
+  minimizes tr(P_a) in ensemble space (Navarro, Buehner and Bedard, ECCC). It favours
+  observations where the spread is large, which can cluster correlated observations (dense
+  radar), so per obs space limits are advisable.
+* The per obs space limits are applied first, then the total. Selection makes the local
+  observation set change abruptly between neighbouring grid points; `localization` is the
+  smoothest.
+* Applied in the plain and hybrid local updates of the deterministic LETKF/GETKF, the scale
+  bands and the separate static localization (also to the ensemble-only member update there).
+  The log reports the mean number of local observations before and after the selection.

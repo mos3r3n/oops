@@ -22,7 +22,31 @@ struct LocalObservations {
   std::vector<std::vector<size_t>> idx;   ///< [obs space] serial indices, increasing
   Eigen::VectorXd dy;                     ///< y - H(x) on the local observations
   Eigen::VectorXd invVar;                 ///< localization weight / sigma_o^2 (R-localized)
+  Eigen::VectorXd rho;                    ///< localization weight (ranking for the selection)
+  Eigen::VectorXd ivar0;                  ///< 1 / sigma_o^2 (unlocalized)
   size_t size() const {return static_cast<size_t>(dy.size());}
+
+  /// Keep the observations at \p keep (increasing positions in the packEigen order)
+  void subset(const std::vector<size_t> & keep) {
+    std::vector<std::vector<size_t>> newIdx(idx.size());
+    Eigen::VectorXd ndy(keep.size()), niv(keep.size()), nrho(keep.size()), niv0(keep.size());
+    size_t pos = 0, space = 0, start = 0;
+    for (size_t k = 0; k < keep.size(); ++k) {
+      const size_t p = keep[k];
+      while (p >= start + idx[space].size()) {start += idx[space].size(); ++space;}
+      newIdx[space].push_back(idx[space][p - start]);
+      ndy[pos] = dy[p];
+      niv[pos] = invVar[p];
+      nrho[pos] = rho[p];
+      niv0[pos] = ivar0[p];
+      ++pos;
+    }
+    idx.swap(newIdx);
+    dy = ndy;
+    invVar = niv;
+    rho = nrho;
+    ivar0 = niv0;
+  }
 };
 
 // -----------------------------------------------------------------------------

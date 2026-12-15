@@ -1740,7 +1740,21 @@ LocalObservations AugmentedLocalEnsembleSolver<MODEL, OBS>::localGroups(
       rhoR[jj].push_back((method == "Z") ? 1.0 : rm);
     }
   }
-  return this->gatherLocal(idx, rhoR);
+  LocalObservations lo = this->gatherLocal(idx, rhoR);
+  // ranking weight for the selection: rho_max (also with the Z method)
+  size_t c = 0;
+  for (size_t jj = 0; jj < nspaces; ++jj) {
+    for (size_t k = 0; k < rmax[jj].size(); ++k) lo.rho[c++] = rmax[jj][k];
+  }
+  std::vector<size_t> keep;
+  if (this->selectLocal(lo, keep)) {
+    for (size_t g = 0; g < ng; ++g) {
+      Eigen::RowVectorXf ag(keep.size());
+      for (size_t k = 0; k < keep.size(); ++k) ag[k] = a[g][keep[k]];
+      a[g] = ag;
+    }
+  }
+  return lo;
 }
 // -----------------------------------------------------------------------------
 
@@ -1778,6 +1792,7 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::measurementUpdate(const Increment
     for (GeometryIterator_ i = this->geometry_.begin(); i != this->geometry_.end(); ++i) {
       this->sdlUpdate(bkg_pert, ana_pert, i);
     }
+    this->logSelection();
   } else {
     ASSERT(hybridActive_);
     // "static obs localizations" of each observer, default its "obs localizations"
@@ -1787,6 +1802,7 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::measurementUpdate(const Increment
     for (GeometryIterator_ i = this->geometry_.begin(); i != this->geometry_.end(); ++i) {
       this->twoLocalizationUpdate(bkg_pert, ana_pert, i);
     }
+    this->logSelection();
   }
 }
 
@@ -1820,7 +1836,9 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::twoLocalizationUpdate(const Incre
     std::vector<std::vector<size_t>> idxE;
     std::vector<std::vector<double>> rhoE;
     this->localObservations(i, this->obsloc(), nullptr, idxE, rhoE);
-    const LocalObservations loE = this->gatherLocal(idxE, rhoE);
+    LocalObservations loE = this->gatherLocal(idxE, rhoE);
+    std::vector<size_t> keepE;
+    this->selectLocal(loE, keepE, false);
     if (loE.size() == 0) {
       Wa_ = Eigen::MatrixXf::Zero(nanal_, nens_);
     } else {
