@@ -82,6 +82,36 @@ namespace oops {
  * The plain update (nothing augmented) stays the derived solver's own.
  * 3D (single valid time) only for the extensions.
  */
+namespace augmented_detail {
+/// Copy the fields \p vars of \p src into \p dst (same geometry, interior points)
+template <typename MODEL>
+void copyVariables(const Increment<MODEL> & src, Increment<MODEL> & dst,
+                 const Variables & vars) {
+  atlas::FieldSet fin, fout;
+  src.toFieldSet(fin);
+  dst.toFieldSet(fout);
+  for (const std::string & var : vars.variables()) {
+    atlas::Field in = fin[var];
+    atlas::Field out = fout[var];
+    ASSERT(in.shape(0) == out.shape(0) && in.shape(1) == out.shape(1));
+    if (in.datatype() == atlas::array::DataType::kind<double>()) {
+      const auto vin = atlas::array::make_view<double, 2>(in);
+      auto vout = atlas::array::make_view<double, 2>(out);
+      for (atlas::idx_t jj = 0; jj < in.shape(0); ++jj) {
+        for (atlas::idx_t jl = 0; jl < in.shape(1); ++jl) vout(jj, jl) = vin(jj, jl);
+      }
+    } else {
+      const auto vin = atlas::array::make_view<float, 2>(in);
+      auto vout = atlas::array::make_view<float, 2>(out);
+      for (atlas::idx_t jj = 0; jj < in.shape(0); ++jj) {
+        for (atlas::idx_t jl = 0; jl < in.shape(1); ++jl) vout(jj, jl) = vin(jj, jl);
+      }
+    }
+  }
+  dst.fromFieldSet(fout);
+}
+}  // namespace augmented_detail
+
 template <typename MODEL, typename OBS>
 class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   typedef Departures<OBS>             Departures_;
@@ -132,37 +162,21 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   /// Also check the column (modulated, static and band) H(x) perturbations for non-finite values
   void checkObsSpaceFinite() const override {
     LocalEnsembleSolver<MODEL, OBS>::checkObsSpaceFinite();
-    for (size_t ii = 0; HZb_ && ii < HZb_->size(); ++ii) {
-      this->checkFiniteDepartures(HZb_->getData(ii), "modulated H(x) perturbations, column " +
-                                  std::to_string(ii + 1));
-    }
-    for (size_t js = 0; HXs_ && js < nstaticCols_; ++js) {
-      this->checkFiniteDepartures(HXs_->getData(js), "static H(x) perturbations, column " +
-                                  std::to_string(js + 1));
-    }
-    for (size_t js = 0; HXsRaw_ && js < nstatic_; ++js) {
-      this->checkFiniteDepartures(HXsRaw_->getData(js), "raw static H(x) perturbations, member "
-                                  + std::to_string(js + 1));
-    }
-    for (size_t b = 0; b < HZband_.size(); ++b) {
-      for (size_t jc = 0; jc < HZband_[b]->size(); ++jc) {
-        this->checkFiniteDepartures(HZband_[b]->getData(jc), "band " + bandNames_[b] +
-                                    " H(x) perturbations, column " + std::to_string(jc + 1));
+    for (const auto & col : columnPerturbations()) {
+      for (size_t jc = 0; jc < col.first->size(); ++jc) {
+        this->checkFiniteDepartures(col.first->getData(jc), col.second + ", column " +
+                                    std::to_string(jc + 1));
       }
     }
   }
 
   /// The assimilated mask also requires valid column perturbations (modulated, static, bands)
   void maskWithSolverPerturbations() override {
-    auto maskWith = [this](const DeparturesEnsemble_ * ens) {
-      for (size_t jc = 0; ens && jc < ens->size(); ++jc) {
-        this->updateAssimilatedMask(ens->getData(jc));
+    for (const auto & col : columnPerturbations()) {
+      for (size_t jc = 0; jc < col.first->size(); ++jc) {
+        this->updateAssimilatedMask(col.first->getData(jc));
       }
-    };
-    maskWith(HZb_.get());
-    maskWith(HXs_.get());
-    maskWith(HXsRaw_.get());
-    for (const auto & hz : HZband_) maskWith(hz.get());
+    }
   }
 
   /// Whole local update: scale-dependent localization, or the hybrid with a separate static
@@ -185,11 +199,13 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   size_t neig_;
   size_t nanal_;
   const bool useSVD_;
+  /// obs-space perturbations of the columns (modulated members; the members for the LETKF)
+  std::unique_ptr<DeparturesEnsemble_> HZb_;
+
+ private:
   const bool inflateMembers_;       ///< sqrt(m) Xb + sqrt(m) Z Wa member update (LETKF)
   bool saveModulatedHofX_ = true;   ///< write hofxm<iter>_<eig>_<mem> to the obs spaces
   bool saveStaticHofX_ = true;      ///< write hofxs<iter>_<eig>_<j> to the obs spaces
-
-  std::unique_ptr<DeparturesEnsemble_> HZb_;
 
   // ---- hybrid (static ensemble) options and data ----
   bool hybrid_ = false;                       ///< "local ensemble DA.hybrid" present
@@ -207,6 +223,7 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   bool pertUpdateHybrid_ = false;             ///< members updated with the hybrid gain
   std::string staticLocMethod_;               ///< "", "Z" or "R": own obs loc. for static part
   std::unique_ptr<ObsLocalizations_> staticObsloc_;  ///< "static obs localizations"
+  std::vector<bool> staticUsed_;              ///< [obs space]: static part seen by the obs space
   bool staticSubset_ = false;                 ///< staticPert_ holds staticVars_ only
   Variables staticVars_;                      ///< variables with static perturbations
   std::unique_ptr<IncrementSet_> staticPert_;  ///< static anomalies (unscaled)
@@ -231,7 +248,44 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   std::vector<eckit::LocalConfiguration> bandInfl_;  ///< posterior inflation of each band
   eckit::LocalConfiguration residInfl_;       ///< posterior inflation of the residual
 
- private:
+  /// Obs-space perturbations of the columns, besides Yb_ (modulated or member columns, static
+  /// columns, raw static anomalies, bands), with a label: for checks and masking
+  std::vector<std::pair<DeparturesEnsemble_ *, std::string>> columnPerturbations() const {
+    std::vector<std::pair<DeparturesEnsemble_ *, std::string>> out;
+    if (HZb_) out.emplace_back(HZb_.get(), "modulated H(x) perturbations");
+    if (HXs_) out.emplace_back(HXs_.get(), "static H(x) perturbations");
+    if (HXsRaw_) out.emplace_back(HXsRaw_.get(), "raw static H(x) perturbations");
+    for (size_t b = 0; b < HZband_.size(); ++b) {
+      out.emplace_back(HZband_[b].get(), "band " + bandNames_[b] + " H(x) perturbations");
+    }
+    return out;
+  }
+
+  // ---- setup (constructor) ----
+  /// Checks shared by the extensions: no Fortran core, no cross validation, 3D
+  void requireExtensionSupport(const std::string & what, bool fortranETKF,
+                               bool crossValidation) const;
+  /// Parse "local ensemble DA.hybrid"
+  void setupHybrid(const eckit::Configuration & localEnsConfig, bool fortranETKF,
+                   bool crossValidation);
+  /// Parse "local ensemble DA.scale dependent localization"
+  void setupScaleBands(const eckit::Configuration & localEnsConfig, bool fortranETKF,
+                       bool crossValidation);
+
+  // ---- reading anomalies (static members, scale bands) ----
+  /// "\p key" variables of \p conf (default: all increment variables), checked
+  Variables incrementSubset(const eckit::Configuration & conf, const std::string & key,
+                            const std::string & what) const;
+  /// Anomalies on \p vars from \p membersKey (full states minus their mean) or \p pertsKey
+  /// (perturbation files, mean removed unless "remove perturbation mean: false") of \p conf
+  std::unique_ptr<IncrementSet_> readAnomalies(const eckit::Configuration & conf,
+                                               const std::string & membersKey,
+                                               const std::string & pertsKey,
+                                               const Variables & vars,
+                                               const std::string & what) const;
+  /// \p src (fields \p vars) on all increment variables, zero for the others
+  std::unique_ptr<IncrementSet_> onIncrementVariables(const IncrementSet_ & src,
+                                                      const Variables & vars) const;
   /// Hybrid: read the static members and form their anomalies X_s (ensemble geometry)
   void readStaticPerturbations();
   /// Hybrid: observe the static anomalies with \p observe(dx, out) (nonlinear or linear H),
@@ -245,6 +299,16 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   void computeHybridWeights(const Eigen::VectorXd & dy, const Eigen::MatrixXf & HZ,
                             const Eigen::MatrixXf & HXs, const Eigen::MatrixXf & YbOrig,
                             const ObsErrors_ & R);
+  /// Hybrid: weights of the augmented columns \p Yc: wa_ and Wa_ ("perturbation update:
+  /// hybrid", reduced gain of P_hyb for the members sqrt(m) Xb), or wa_ only ("ensemble"; Wa_
+  /// then from columnWeights with the dynamic columns)
+  void augmentedWeights(const Eigen::VectorXd & dy, const Eigen::MatrixXf & Yc,
+                        const Eigen::MatrixXf & YbOrig, const ObsErrors_ & R);
+  /// GETKF/LETKF weights (\p wa, Wa_) of the columns \p Y with the member innovations
+  /// \p YbOrig: prior inflation in the weights (GETKF), or sqrt(m) in the columns and
+  /// innovations with mult 1 (inflated member update, LETKF)
+  void columnWeights(const Eigen::VectorXd & dy, const Eigen::MatrixXf & Y,
+                     const Eigen::MatrixXf & YbOrig, const ObsErrors_ & R, Eigen::VectorXf & wa);
   /// Hybrid: mean weights (Yc R^-1 Yc^T + (k-1) I)^-1 Yc R^-1 dy by Cholesky, in the smaller of
   /// ensemble space and local observation space
   Eigen::VectorXf hybridMeanWeights(const Eigen::VectorXd & dy, const Eigen::MatrixXf & Yc,
@@ -256,10 +320,22 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   /// Hybrid, two localizations: local update at grid point \p i
   void twoLocalizationUpdate(const IncrementSet_ & bkg_pert, IncrementSet_ & ana_pert,
                              const GeometryIterator_ & i);
-  /// Localization weights \p w on the observations selected by \p support (packEigen order),
-  /// 0 where \p w has none; \p nmatched / \p nw: weights of \p w inside the support / in all
-  Eigen::VectorXd alignLocalization(const Departures_ & w, const Departures_ & support,
-                                    size_t & nmatched, size_t & nw) const;
+  // ---- several observation localizations (scale bands, separate static localization) ----
+  /// Obs localizations of a group of columns: "\p key" of each observer (a list), default its
+  /// "obs localizations"; an empty list: the group does not see that obs space (\p used)
+  std::unique_ptr<ObsLocalizations_> groupObsLocalizations(const std::string & key,
+                                                           const std::string & label,
+                                                           std::vector<bool> & used) const;
+  /// Local observations of grid point \p i for groups of columns with their own localizations
+  /// rho_g (\p locs[g], restricted to the obs spaces of \p used[g]; null: all): the union of
+  /// their (assimilated) observations, returned with rho_max = max_g rho_g as values. \p a[g]:
+  /// weights of group g on these observations (packEigen order), rho_g for "Z" (Kotsuki et al.
+  /// 2022, R unlocalized) or sqrt(rho_g / rho_max) for "R" (R localized with rho_max, so each
+  /// group's effective localization is rho_g); R_ is localized accordingly.
+  Departures_ localGroups(const GeometryIterator_ & i,
+                          const std::vector<const ObsLocalizations_ *> & locs,
+                          const std::vector<const std::vector<bool> *> & used,
+                          const std::string & method, std::vector<Eigen::RowVectorXf> & a);
   /// SDL: read the band members/perturbations (anomalies about the band mean)
   void readBands();
   /// SDL: observe the modulated bands of member \p iens with \p observe(dz, out) and subtract
@@ -288,31 +364,6 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   const VerticalLocEV_ & staticVertLoc() const {return vertlocStatic_ ? *vertlocStatic_ : vertloc_;}
   /// Hybrid: static anomaly \p js on the increment variables (zero where no static field)
   void staticIncrement(size_t js, Increment4D_ & dx) const;
-  /// Copy the fields \p vars of \p src into \p dst (same geometry, interior points)
-  static void copyVariables(const Increment_ & src, Increment_ & dst, const Variables & vars) {
-    atlas::FieldSet fin, fout;
-    src.toFieldSet(fin);
-    dst.toFieldSet(fout);
-    for (const std::string & var : vars.variables()) {
-      atlas::Field in = fin[var];
-      atlas::Field out = fout[var];
-      ASSERT(in.shape(0) == out.shape(0) && in.shape(1) == out.shape(1));
-      if (in.datatype() == atlas::array::DataType::kind<double>()) {
-        const auto vin = atlas::array::make_view<double, 2>(in);
-        auto vout = atlas::array::make_view<double, 2>(out);
-        for (atlas::idx_t jj = 0; jj < in.shape(0); ++jj) {
-          for (atlas::idx_t jl = 0; jl < in.shape(1); ++jl) vout(jj, jl) = vin(jj, jl);
-        }
-      } else {
-        const auto vin = atlas::array::make_view<float, 2>(in);
-        auto vout = atlas::array::make_view<float, 2>(out);
-        for (atlas::idx_t jj = 0; jj < in.shape(0); ++jj) {
-          for (atlas::idx_t jl = 0; jl < in.shape(1); ++jl) vout(jj, jl) = vin(jj, jl);
-        }
-      }
-    }
-    dst.fromFieldSet(fout);
-  }
 };
 
 // -----------------------------------------------------------------------------
@@ -345,6 +396,34 @@ AugmentedLocalEnsembleSolver<MODEL, OBS>::AugmentedLocalEnsembleSolver(
   const eckit::LocalConfiguration localEnsConfig = config.getSubConfiguration("local ensemble DA");
   const bool crossValidation = localEnsConfig.has("cross validation");
 
+  setupHybrid(localEnsConfig, fortranETKF, crossValidation);
+  setupScaleBands(localEnsConfig, fortranETKF, crossValidation);
+  Log::trace() << "AugmentedLocalEnsembleSolver<MODEL, OBS>::create done" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void AugmentedLocalEnsembleSolver<MODEL, OBS>::requireExtensionSupport(const std::string & what,
+                                                                       bool fortranETKF,
+                                                                       bool crossValidation) const {
+  if (fortranETKF) {
+    throw eckit::BadValue(what + " requires `fortran ETKF: false` (the Fortran core assumes the "
+                          "plain ensemble)", Here());
+  }
+  if (crossValidation) {
+    throw eckit::NotImplemented(what + " with cross validation", Here());
+  }
+  if (this->xbmean_.times().size() != 1) {
+    throw eckit::NotImplemented(what + " is for 3D (one valid time) only", Here());
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void AugmentedLocalEnsembleSolver<MODEL, OBS>::setupHybrid(
+    const eckit::Configuration & localEnsConfig, bool fortranETKF, bool crossValidation) {
   // weight >= 1: the static part is switched off entirely (no static files read, no static
   // H(x), no augmented solve) and the plain LETKF/GETKF is run; "keep static part at weight 1:
   // true"
@@ -364,6 +443,7 @@ AugmentedLocalEnsembleSolver<MODEL, OBS>::AugmentedLocalEnsembleSolver(
     }
   }
   if (localEnsConfig.has("hybrid") && !hybridOff) {
+    requireExtensionSupport("local ensemble DA.hybrid", fortranETKF, crossValidation);
     hybrid_ = true;
     hybConf_ = localEnsConfig.getSubConfiguration("hybrid");
     modulateStatic_ = hybConf_.getBool("modulate static members", false);
@@ -372,7 +452,8 @@ AugmentedLocalEnsembleSolver<MODEL, OBS>::AugmentedLocalEnsembleSolver(
     if (hybConf_.has("static vertical localization")) {
       modulateStatic_ = true;
       vertlocStatic_ = std::make_unique<VerticalLocEV_>(
-          hybConf_.getSubConfiguration("static vertical localization"), xbmean[0], incvars);
+          hybConf_.getSubConfiguration("static vertical localization"), this->xbmean_[0],
+          this->incvars_);
     }
     if (vertloc_.identity() && modulateStatic_) {
       throw eckit::BadValue("hybrid without vertical modulation (LETKF): no `modulate static "
@@ -388,20 +469,9 @@ AugmentedLocalEnsembleSolver<MODEL, OBS>::AugmentedLocalEnsembleSolver(
                   << std::endl;
     }
     hybWeight_ = std::min(1.0, hybConf_.getDouble("weight", 0.5));
-    if (fortranETKF) {
-      throw eckit::BadValue("local ensemble DA.hybrid requires `fortran ETKF: false` (the "
-                            "Fortran ETKF core assumes the plain ensemble)", Here());
-    }
-    if (crossValidation) {
-      throw eckit::NotImplemented("local ensemble DA.hybrid with cross validation", Here());
-    }
     if (hybConf_.has("static members") == hybConf_.has("static perturbations")) {
       throw eckit::BadValue("local ensemble DA.hybrid needs exactly one of `static members` "
                             "(full states) or `static perturbations` (perturbation files)", Here());
-    }
-    if (xbmean.times().size() != 1) {
-      throw eckit::NotImplemented("local ensemble DA.hybrid is for 3D (one valid time) only",
-                                  Here());
     }
     const std::string pupd = hybConf_.getString("perturbation update", "ensemble");
     if (pupd != "ensemble" && pupd != "hybrid") {
@@ -438,24 +508,23 @@ AugmentedLocalEnsembleSolver<MODEL, OBS>::AugmentedLocalEnsembleSolver(
                             Here());
     }
   }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void AugmentedLocalEnsembleSolver<MODEL, OBS>::setupScaleBands(
+    const eckit::Configuration & localEnsConfig, bool fortranETKF, bool crossValidation) {
   if (localEnsConfig.has("scale dependent localization")) {
     const eckit::LocalConfiguration sc = localEnsConfig.getSubConfiguration(
                                            "scale dependent localization");
     if (hybrid_) {
       throw eckit::NotImplemented("scale dependent localization together with hybrid", Here());
     }
-    if (fortranETKF) {
-      throw eckit::BadValue("scale dependent localization requires `fortran ETKF: false`", Here());
-    }
-    if (crossValidation) {
-      throw eckit::NotImplemented("scale dependent localization with cross validation", Here());
-    }
+    requireExtensionSupport("local ensemble DA.scale dependent localization", fortranETKF,
+                            crossValidation);
     if (this->useNergerRegulation()) {
       throw eckit::NotImplemented("scale dependent localization with Nerger regulation", Here());
-    }
-    if (xbmean.times().size() != 1) {
-      throw eckit::NotImplemented("scale dependent localization is for 3D (one valid time) only",
-                                  Here());
     }
     sdlMethod_ = sc.getString("localization method", "Z");
     if (sdlMethod_ != "Z" && sdlMethod_ != "R") {
@@ -487,7 +556,7 @@ AugmentedLocalEnsembleSolver<MODEL, OBS>::AugmentedLocalEnsembleSolver(
       }
       if (bc.has("vertical localization")) {
         bandVertloc_.push_back(std::make_unique<VerticalLocEV_>(
-            bc.getSubConfiguration("vertical localization"), xbmean[0], incvars));
+            bc.getSubConfiguration("vertical localization"), this->xbmean_[0], this->incvars_));
       } else {
         bandVertloc_.push_back(nullptr);
       }
@@ -554,7 +623,77 @@ AugmentedLocalEnsembleSolver<MODEL, OBS>::AugmentedLocalEnsembleSolver(
                 << " summed columns" << std::endl;
     sdl_ = true;
   }
-  Log::trace() << "AugmentedLocalEnsembleSolver<MODEL, OBS>::create done" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+Variables AugmentedLocalEnsembleSolver<MODEL, OBS>::incrementSubset(
+    const eckit::Configuration & conf, const std::string & key, const std::string & what) const {
+  const Variables vars = conf.has(key) ? Variables(conf, key) : this->incvars_;
+  for (const std::string & var : vars.variables()) {
+    if (!this->incvars_.has(var)) {
+      throw eckit::BadValue(what + ": " + var + " is not an increment variable", Here());
+    }
+  }
+  return vars;
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+std::unique_ptr<IncrementSet<MODEL>> AugmentedLocalEnsembleSolver<MODEL, OBS>::readAnomalies(
+    const eckit::Configuration & conf, const std::string & membersKey,
+    const std::string & pertsKey, const Variables & vars, const std::string & what) const {
+  if (conf.has(membersKey) == conf.has(pertsKey)) {
+    throw eckit::BadValue(what + " needs exactly one of `" + membersKey + "` (full states) or `"
+                          + pertsKey + "` (perturbation files)", Here());
+  }
+  std::unique_ptr<IncrementSet_> anom;
+  if (conf.has(membersKey)) {
+    // full states (e.g. "members from template"): anomalies about their mean
+    const StateSet_ xs(this->geometry_, conf.getSubConfiguration(membersKey));
+    if (xs.times() != this->xbmean_.times()) {
+      throw eckit::BadValue(what + ": `" + membersKey + "` must have the valid times of the "
+                            "background", Here());
+    }
+    const StateSet_ xsmean = xs.ens_mean();
+    std::vector<int> members(xs.ens_size());
+    std::iota(members.begin(), members.end(), 0);
+    anom = std::make_unique<IncrementSet_>(xs, xsmean, vars, members);
+  } else {
+    // perturbation files (e.g. NMC f24 - f12, filtered perturbations), valid times of the
+    // background; for MPAS-JEDI read without the model-to-analysis conversion ("transform model
+    // to analysis: false"). Their mean is removed unless "remove perturbation mean: false".
+    anom = std::make_unique<IncrementSet_>(this->geometry_, vars, this->xbmean_.times(),
+                                           conf.getSubConfiguration(pertsKey));
+    if (conf.getBool("remove perturbation mean", true) && anom->ens_size() > 1) {
+      const IncrementSet_ pmean = anom->ens_mean();
+      for (size_t j = 0; j < anom->ens_size(); ++j) {
+        for (size_t it = 0; it < anom->time_size(); ++it) (*anom)(it, j) -= pmean(it, 0);
+      }
+    }
+  }
+  return anom;
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+std::unique_ptr<IncrementSet<MODEL>> AugmentedLocalEnsembleSolver<MODEL, OBS>::
+    onIncrementVariables(const IncrementSet_ & src, const Variables & vars) const {
+  std::vector<int> members(src.ens_size());
+  std::iota(members.begin(), members.end(), 0);
+  auto full = std::make_unique<IncrementSet_>(this->geometry_, this->incvars_,
+                                              this->xbmean_.times(), this->xbmean_.commTime(),
+                                              members);
+  full->zero();
+  for (size_t j = 0; j < src.ens_size(); ++j) {
+    for (size_t it = 0; it < src.time_size(); ++it) {
+      augmented_detail::copyVariables(src(it, j), (*full)(it, j), vars);
+    }
+  }
+  return full;
 }
 
 // -----------------------------------------------------------------------------
@@ -562,73 +701,28 @@ AugmentedLocalEnsembleSolver<MODEL, OBS>::AugmentedLocalEnsembleSolver(
 template <typename MODEL, typename OBS>
 void AugmentedLocalEnsembleSolver<MODEL, OBS>::readStaticPerturbations() {
   util::Timer timer(classname(), "readStaticPerturbations");
-  if (hybConf_.has("static perturbations")) {
-    // Perturbation files (e.g. NMC differences f24 - f12) read as increments of the increment
-    // variables, with the same valid times as the background. For MPAS-JEDI, read them without
-    // the model-to-analysis conversion ("transform model to analysis: false").
-    // The files need only "static perturbation variables" (default: all increment variables);
-    // the other increment variables get a zero static perturbation (e.g. hydrometeors).
-    const Variables svars = hybConf_.has("static perturbation variables")
-                            ? Variables(hybConf_, "static perturbation variables")
-                            : this->incvars_;
-    for (const std::string & var : svars.variables()) {
-      if (!this->incvars_.has(var)) {
-        throw eckit::BadValue("static perturbation variable " + var +
-                              " is not an increment variable", Here());
-      }
-    }
-    IncrementSet_ pin(this->geometry_, svars, this->xbmean_.times(),
-                      hybConf_.getSubConfiguration("static perturbations"));
-    nstatic_ = pin.ens_size();
-    if (hybConf_.getBool("remove perturbation mean", true) && nstatic_ > 1) {
-      const IncrementSet_ pmean = pin.ens_mean();
-      for (size_t js = 0; js < nstatic_; ++js) {
-        for (size_t it = 0; it < pin.time_size(); ++it) {
-          pin(it, js) -= pmean(it, 0);
-        }
-      }
-    }
-    staticVars_ = svars;
-    if (svars == this->incvars_ || !modulateStatic_) {
-      // stored on the static variables only; the other increment variables are zero and are
-      // filled in locally (staticLocal, staticIncrement), which saves memory for a subset
-      staticSubset_ = !(svars == this->incvars_);
-      staticPert_ = std::make_unique<IncrementSet_>(pin);
-      if (staticSubset_) {
-        Log::info() << "Hybrid: static perturbations for " << svars
-                    << ", zero for the other increment variables" << std::endl;
-      }
-    } else {
-      // modulated static members need the full increment layout
-      std::vector<int> members(nstatic_);
-      std::iota(members.begin(), members.end(), 0);
-      staticPert_ = std::make_unique<IncrementSet_>(this->geometry_, this->incvars_,
-                                                    this->xbmean_.times(),
-                                                    this->xbmean_.commTime(), members);
-      staticPert_->zero();
-      for (size_t js = 0; js < nstatic_; ++js) {
-        for (size_t it = 0; it < pin.time_size(); ++it) {
-          copyVariables(pin(it, js), (*staticPert_)(it, js), svars);
-        }
-      }
-      Log::info() << "Hybrid: static perturbations for " << svars
-                  << ", zero for the other increment variables" << std::endl;
-    }
+  // "static members" (full states) or "static perturbations" (files), on the "static
+  // perturbation variables" (default: all increment variables); the other increment variables
+  // get a zero static perturbation (e.g. hydrometeors)
+  staticVars_ = incrementSubset(hybConf_, "static perturbation variables",
+                                "local ensemble DA.hybrid.static perturbation variables");
+  std::unique_ptr<IncrementSet_> pin = readAnomalies(hybConf_, "static members",
+                                                     "static perturbations", staticVars_,
+                                                     "local ensemble DA.hybrid");
+  nstatic_ = pin->ens_size();
+  staticSubset_ = !(staticVars_ == this->incvars_);
+  if (!staticSubset_ || !modulateStatic_) {
+    // stored on the static variables only; the other increment variables are zero and are
+    // filled in locally (staticLocal, staticIncrement), which saves memory for a subset
+    staticPert_ = std::move(pin);
   } else {
-    // Full states (e.g. "members from template"), with the same valid times as the background;
-    // their mean is removed, so only the anomalies enter B_s.
-    const StateSet_ xs(this->geometry_, hybConf_.getSubConfiguration("static members"));
-    if (xs.times() != this->xbmean_.times()) {
-      throw eckit::BadValue("local ensemble DA.hybrid.static members must have the same valid "
-                            "times as the background ensemble", Here());
-    }
-    nstatic_ = xs.ens_size();
-    staticVars_ = this->incvars_;
+    // modulated static members need the full increment layout
+    staticPert_ = onIncrementVariables(*pin, staticVars_);
     staticSubset_ = false;
-    const StateSet_ xsmean = xs.ens_mean();
-    std::vector<int> members(nstatic_);
-    std::iota(members.begin(), members.end(), 0);
-    staticPert_ = std::make_unique<IncrementSet_>(xs, xsmean, this->incvars_, members);
+  }
+  if (!(staticVars_ == this->incvars_)) {
+    Log::info() << "Hybrid: static perturbations for " << staticVars_
+                << ", zero for the other increment variables" << std::endl;
   }
   if (nstatic_ < 2) {
     throw eckit::BadValue("local ensemble DA.hybrid needs at least 2 static members", Here());
@@ -645,7 +739,7 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::staticIncrement(size_t js, Increm
   for (size_t it = 0; it < staticPert_->time_size(); ++it) {
     if (staticSubset_) {
       dx[it].zero();
-      copyVariables((*staticPert_)(it, js), dx[it], staticVars_);
+      augmented_detail::copyVariables((*staticPert_)(it, js), dx[it], staticVars_);
     } else {
       dx[it] = (*staticPert_)(it, js);
     }
@@ -778,61 +872,21 @@ template <typename MODEL, typename OBS>
 void AugmentedLocalEnsembleSolver<MODEL, OBS>::readBands() {
   util::Timer timer(classname(), "readBands");
   bandPert_.clear();
-  std::vector<int> members(nens_);
-  std::iota(members.begin(), members.end(), 0);
   for (size_t b = 0; b < bandConfs_.size(); ++b) {
     const eckit::LocalConfiguration & bc = bandConfs_[b];
+    const std::string what = "scale dependent localization: band " + bandNames_[b];
     // band variables (default: all increment variables); the others are zero in the band, i.e.
     // entirely in the residual (e.g. hydrometeors, reflectivity)
-    const Variables bvars = bc.has("variables") ? Variables(bc, "variables") : this->incvars_;
-    for (const std::string & var : bvars.variables()) {
-      if (!this->incvars_.has(var)) {
-        throw eckit::BadValue("scale dependent localization: band variable " + var +
-                              " is not an increment variable", Here());
-      }
-    }
-    std::unique_ptr<IncrementSet_> pin;
-    if (bc.has("members")) {
-      // filtered full states, member j matching background member j; anomalies about their mean
-      const StateSet_ xs(this->geometry_, bc.getSubConfiguration("members"));
-      if (xs.times() != this->xbmean_.times()) {
-        throw eckit::BadValue("scale dependent localization: band " + bandNames_[b] +
-                              " members must have the background valid time", Here());
-      }
-      if (xs.ens_size() != nens_) {
-        throw eckit::BadValue("scale dependent localization: band " + bandNames_[b] + " has " +
-                              std::to_string(xs.ens_size()) + " members, the ensemble " +
-                              std::to_string(nens_), Here());
-      }
-      const StateSet_ xsmean = xs.ens_mean();
-      pin = std::make_unique<IncrementSet_>(xs, xsmean, bvars, members);
-    } else {
-      // filtered perturbation files (read without the model-to-analysis conversion)
-      pin = std::make_unique<IncrementSet_>(this->geometry_, bvars, this->xbmean_.times(),
-                                            bc.getSubConfiguration("perturbations"));
-      if (pin->ens_size() != nens_) {
-        throw eckit::BadValue("scale dependent localization: band " + bandNames_[b] + " has " +
-                              std::to_string(pin->ens_size()) + " perturbations, the ensemble " +
-                              std::to_string(nens_), Here());
-      }
-      if (bc.getBool("remove perturbation mean", true) && nens_ > 1) {
-        const IncrementSet_ pmean = pin->ens_mean();
-        for (size_t j = 0; j < nens_; ++j) {
-          for (size_t it = 0; it < pin->time_size(); ++it) (*pin)(it, j) -= pmean(it, 0);
-        }
-      }
+    const Variables bvars = incrementSubset(bc, "variables", what);
+    // filtered members (member j matching background member j) or filtered perturbations
+    const std::unique_ptr<IncrementSet_> pin = readAnomalies(bc, "members", "perturbations",
+                                                             bvars, what);
+    if (pin->ens_size() != nens_) {
+      throw eckit::BadValue(what + " has " + std::to_string(pin->ens_size()) + " members, the "
+                            "ensemble " + std::to_string(nens_), Here());
     }
     // full increment layout (needed for the modulation and the residual)
-    auto full = std::make_unique<IncrementSet_>(this->geometry_, this->incvars_,
-                                                this->xbmean_.times(),
-                                                this->xbmean_.commTime(), members);
-    full->zero();
-    for (size_t j = 0; j < nens_; ++j) {
-      for (size_t it = 0; it < pin->time_size(); ++it) {
-        copyVariables((*pin)(it, j), (*full)(it, j), bvars);
-      }
-    }
-    bandPert_.push_back(std::move(full));
+    bandPert_.push_back(onIncrementVariables(*pin, bvars));
     Log::info() << "Scale dependent localization: band " << bandNames_[b]
                 << " read for " << bvars << std::endl;
   }
@@ -1414,42 +1468,19 @@ Observations<OBS> AugmentedLocalEnsembleSolver<MODEL, OBS>::computeHofX(const St
   // departures
   this->applyAssimilatedMask(this->omb_);
   this->applyAssimilatedMask(yb_mean);
-  for (size_t iens = 0; iens < nanal_; ++iens) {
-    tmpDeps.zero();
-    tmpDeps = (this->HZb_)->getData(iens);
+  for (size_t iens = 0; iens < nens_; ++iens) {
+    tmpDeps = (this->Yb_)->getData(iens);
     this->applyAssimilatedMask(tmpDeps);
-    (this->HZb_)->setData(iens, tmpDeps);
-    if (iens < nens_) {
-      tmpDeps.zero();
-      tmpDeps = (this->Yb_)->getData(iens);
+    (this->Yb_)->setData(iens, tmpDeps);
+  }
+  for (const auto & col : columnPerturbations()) {
+    for (size_t jc = 0; jc < col.first->size(); ++jc) {
+      tmpDeps = col.first->getData(jc);
       this->applyAssimilatedMask(tmpDeps);
-      (this->Yb_)->setData(iens, tmpDeps);
+      col.first->setData(jc, tmpDeps);
     }
   }
-  if (HXs_) {
-    for (size_t js = 0; js < nstaticCols_; ++js) {
-      tmpDeps = HXs_->getData(js);
-      this->applyAssimilatedMask(tmpDeps);
-      HXs_->setData(js, tmpDeps);
-    }
-  }
-  if (HXsRaw_) {
-    for (size_t js = 0; js < nstatic_; ++js) {
-      tmpDeps = HXsRaw_->getData(js);
-      this->applyAssimilatedMask(tmpDeps);
-      HXsRaw_->setData(js, tmpDeps);
-    }
-  }
-  if (sdlNow) {
-    for (size_t b = 0; b < HZband_.size(); ++b) {
-      for (size_t jc = 0; jc < HZband_[b]->size(); ++jc) {
-        tmpDeps = HZband_[b]->getData(jc);
-        this->applyAssimilatedMask(tmpDeps);
-        HZband_[b]->setData(jc, tmpDeps);
-      }
-    }
-    sdlActive_ = true;
-  }
+  if (sdlNow) sdlActive_ = true;
 
   return yb_mean;
 }
@@ -1494,6 +1525,21 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::computeHybridWeights(const Eigen:
   util::Timer timer(classname(), "computeHybridWeights");
   Eigen::MatrixXf Yc(HZ.rows() + HXs.rows(), HZ.cols());
   Yc << static_cast<float>(colScaleDyn_) * HZ, static_cast<float>(colScaleStatic_) * HXs;
+  augmentedWeights(dy, Yc, YbOrig, R);
+  if (!pertUpdateHybrid_) {
+    // members: the plain GETKF/LETKF perturbation update with the dynamic ensemble only
+    Eigen::VectorXf waDyn;
+    columnWeights(dy, HZ, YbOrig, R, waDyn);
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void AugmentedLocalEnsembleSolver<MODEL, OBS>::augmentedWeights(const Eigen::VectorXd & dy,
+                                                                const Eigen::MatrixXf & Yc,
+                                                                const Eigen::MatrixXf & YbOrig,
+                                                                const ObsErrors_ & R) {
   if (pertUpdateHybrid_) {
     // hybrid reduced gain for the members (Lei, Wang and Tan 2021): the members are the
     // inflated prior perturbations sqrt(m) X_b, updated with the reduced gain of P_hyb; m is
@@ -1502,19 +1548,29 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::computeHybridWeights(const Eigen:
     oops::detGETKF_computeWeights(dy.cast<float>(), Yc, sm * YbOrig, R, 1.0f, useSVD_,
                                   wa_, Wa_);
   } else {
-    // mean: hybrid gain (Cholesky, no eigendecomposition of the augmented matrix);
-    // members: the standard GETKF perturbation update with the dynamic ensemble only
+    // mean only: hybrid gain (Cholesky, no eigendecomposition of the augmented matrix)
     wa_ = hybridMeanWeights(dy, Yc, R);
-    Eigen::VectorXf waDyn;
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void AugmentedLocalEnsembleSolver<MODEL, OBS>::columnWeights(const Eigen::VectorXd & dy,
+                                                             const Eigen::MatrixXf & Y,
+                                                             const Eigen::MatrixXf & YbOrig,
+                                                             const ObsErrors_ & R,
+                                                             Eigen::VectorXf & wa) {
+  if (inflateMembers_) {
+    // gain form on the inflated prior: sqrt(m) in the columns and the member innovations,
+    // weights with mult 1 (= the LETKF transform when the columns are the members)
+    const float sm = static_cast<float>(memberInflation());
+    oops::detGETKF_computeWeights(dy.cast<float>(), sm * Y, sm * YbOrig, R, 1.0f, useSVD_,
+                                  wa, Wa_);
+  } else {
+    // GETKF: prior inflation in the weights
     const float infl = this->inflopt_.getFloat("mult", 1.0);
-    if (inflateMembers_) {
-      // gain form on the inflated prior (= LETKF transform when the columns are the members)
-      const float sm = static_cast<float>(memberInflation());
-      oops::detGETKF_computeWeights(dy.cast<float>(), sm * HZ, sm * YbOrig, R, 1.0f, useSVD_,
-                                    waDyn, Wa_);
-    } else {
-      oops::detGETKF_computeWeights(dy.cast<float>(), HZ, YbOrig, R, infl, useSVD_, waDyn, Wa_);
-    }
+    oops::detGETKF_computeWeights(dy.cast<float>(), Y, YbOrig, R, infl, useSVD_, wa, Wa_);
   }
 }
 
@@ -1566,108 +1622,141 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::hybridLocalUpdate(
 // -----------------------------------------------------------------------------
 
 template <typename MODEL, typename OBS>
-Eigen::VectorXd AugmentedLocalEnsembleSolver<MODEL, OBS>::alignLocalization(const Departures_ & w,
-                                                                  const Departures_ & support,
-                                                                  size_t & nmatched,
-                                                                  size_t & nw) const {
-  const std::vector<std::vector<size_t>> idxS = support.maskAndSerialIndices(support);
-  const std::vector<std::vector<size_t>> idxW = w.maskAndSerialIndices(w);
-  const Eigen::VectorXd vw = w.packEigen(w);
-  size_t ntot = 0;
-  for (const auto & v : idxS) ntot += v.size();
-  Eigen::VectorXd out = Eigen::VectorXd::Zero(ntot);
-  nmatched = 0;
-  nw = vw.size();
-  size_t io = 0, offW = 0;
-  for (size_t jj = 0; jj < idxS.size(); ++jj) {
-    const std::vector<size_t> & is = idxS[jj];
-    const std::vector<size_t> & iw = idxW[jj];
-    size_t b = 0;
-    for (size_t a = 0; a < is.size(); ++a, ++io) {
-      while (b < iw.size() && iw[b] < is[a]) ++b;
-      if (b < iw.size() && iw[b] == is[a]) {
-        out[io] = vw[offW + b];
-        ++nmatched;
+std::unique_ptr<ObsLocalizations<MODEL, OBS>>
+AugmentedLocalEnsembleSolver<MODEL, OBS>::groupObsLocalizations(const std::string & key,
+                                                                const std::string & label,
+                                                                std::vector<bool> & used) const {
+  std::vector<eckit::LocalConfiguration> obsconfs = this->observersconf_.getSubConfigurations();
+  ASSERT(obsconfs.size() == this->obspaces_.size());
+  used.assign(obsconfs.size(), true);
+  for (size_t jj = 0; jj < obsconfs.size(); ++jj) {
+    eckit::LocalConfiguration & oc = obsconfs[jj];
+    const bool own = oc.has(key);
+    if (own) {
+      const std::vector<eckit::LocalConfiguration> gl = oc.getSubConfigurations(key);
+      used[jj] = !gl.empty();
+      oc.set("obs localizations", gl);
+    }
+    Log::info() << label << (used[jj] ? " used" : " not used") << " by obs space "
+                << this->obspaces_[jj].obsname()
+                << (own ? "" : " (with its obs localizations)") << std::endl;
+  }
+  eckit::LocalConfiguration wrap;
+  wrap.set("observers", obsconfs);
+  const eckit::LocalConfiguration groupConf(wrap, "observers");
+  return std::make_unique<ObsLocalizations_>(groupConf, this->obspaces_);
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+Departures<OBS> AugmentedLocalEnsembleSolver<MODEL, OBS>::localGroups(
+    const GeometryIterator_ & i, const std::vector<const ObsLocalizations_ *> & locs,
+    const std::vector<const std::vector<bool> *> & used, const std::string & method,
+    std::vector<Eigen::RowVectorXf> & a) {
+  ASSERT(locs.size() == used.size());
+  const double miss = util::missingValue<double>();
+  const size_t ng = locs.size();
+  // localization of each group, serialized over all obs spaces (assimilated observations only),
+  // missing outside it and in the obs spaces the group does not see
+  std::vector<std::vector<double>> w(ng);
+  for (size_t g = 0; g < ng; ++g) {
+    Departures_ loc(this->obspaces_);
+    loc.ones();
+    locs[g]->computeLocalization(i, loc);
+    this->applyAssimilatedMask(loc);
+    const std::vector<size_t> sizes = loc.serialSizes();
+    for (size_t jj = 0; jj < loc.size(); ++jj) {
+      if (!used[g] || (*used[g])[jj]) {
+        loc[jj].serialize(w[g]);
+      } else {
+        w[g].insert(w[g].end(), sizes[jj], miss);
       }
     }
-    offW += iw.size();
   }
-  return out;
+  // local observations: the union; rho_max = max_g rho_g
+  const size_t ntot = w[0].size();
+  std::vector<double> rmax(ntot, miss);
+  size_t nlocal = 0;
+  for (size_t n = 0; n < ntot; ++n) {
+    for (size_t g = 0; g < ng; ++g) {
+      ASSERT(w[g].size() == ntot);
+      if (w[g][n] != miss) rmax[n] = (rmax[n] == miss) ? w[g][n] : std::max(rmax[n], w[g][n]);
+    }
+    if (rmax[n] != miss) ++nlocal;
+  }
+  Departures_ support(this->obspaces_);
+  size_t idx = 0;
+  for (size_t jj = 0; jj < support.size(); ++jj) support[jj].deserialize(rmax, idx);
+  a.clear();
+  if (nlocal == 0) return support;
+  // weights of each group on the local observations (packEigen order), 0 where it has none
+  for (size_t g = 0; g < ng; ++g) {
+    std::vector<double> v(ntot, miss);
+    for (size_t n = 0; n < ntot; ++n) {
+      if (rmax[n] == miss) continue;
+      const double rho = (w[g][n] == miss) ? 0.0 : w[g][n];
+      v[n] = (method == "Z") ? rho : (rmax[n] > 0.0 ? std::sqrt(rho / rmax[n]) : 0.0);
+    }
+    Departures_ dv(this->obspaces_);
+    size_t iv = 0;
+    for (size_t jj = 0; jj < dv.size(); ++jj) dv[jj].deserialize(v, iv);
+    a.push_back(dv.packEigen(support).cast<float>().transpose());
+  }
+  // R: unlocalized (Z) or localized with rho_max (R)
+  Departures_ locR(support);
+  if (method == "Z") {
+    locR.ones();
+    locR.mask(support);
+  }
+  this->R_->localize(locR);
+  return support;
 }
 
 // -----------------------------------------------------------------------------
 
 template <typename MODEL, typename OBS>
 void AugmentedLocalEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_ & bkg_pert,
-                                                       IncrementSet_ & ana_pert) {
+                                                                 IncrementSet_ & ana_pert) {
+  // plain or hybrid with one localization: the common loop of LocalEnsembleSolver, which calls
+  // the derived solver's local update (hybridActive / hybridLocalUpdate)
+  if (!sdl_ && !(hybrid_ && !staticLocMethod_.empty())) {
+    LocalEnsembleSolver<MODEL, OBS>::measurementUpdate(bkg_pert, ana_pert);
+    return;
+  }
+  // several localizations (scale bands, or a separate one for the static part): own loop
+  if (this->useNergerRegulation()) {
+    throw eckit::NotImplemented("Nerger regulation with several obs localizations (scale "
+                                "dependent localization, hybrid.static localization method)",
+                                Here());
+  }
+  if (sdl_ && !sdlActive_) {
+    throw eckit::BadValue("scale dependent localization: band H(x) missing (computeHofX "
+                          "for the prior was not run)", Here());
+  }
+  this->checkObsSpaceFinite();
+  this->prepareUpdate();
   if (sdl_) {
-    if (!sdlActive_) {
-      throw eckit::BadValue("scale dependent localization: band H(x) missing (computeHofX "
-                            "for the prior was not run)", Here());
-    }
-    this->checkObsSpaceFinite();
-    this->prepareUpdate();
-    // observation localization of each band: "band obs localizations.<name>" of each observer
-    // (a list), default its "obs localizations"; an empty list: the band is not seen by that
-    // obs space (e.g. radar with the large scales)
-    const std::vector<eckit::LocalConfiguration> obsconfs0 =
-        this->observersconf_.getSubConfigurations();
-    ASSERT(obsconfs0.size() == this->obspaces_.size());
+    // "band obs localizations.<name>" of each observer, default its "obs localizations"
     bandObsloc_.clear();
-    bandUsed_.assign(bandNames_.size(), std::vector<bool>(obsconfs0.size(), true));
+    bandUsed_.assign(bandNames_.size(), std::vector<bool>());
     for (size_t b = 0; b < bandNames_.size(); ++b) {
-      std::vector<eckit::LocalConfiguration> obsconfs = obsconfs0;
-      for (size_t jj = 0; jj < obsconfs.size(); ++jj) {
-        eckit::LocalConfiguration & oc = obsconfs[jj];
-        const std::string key = "band obs localizations." + bandNames_[b];
-        if (oc.has(key)) {
-          const std::vector<eckit::LocalConfiguration> bl = oc.getSubConfigurations(key);
-          bandUsed_[b][jj] = !bl.empty();
-          oc.set("obs localizations", bl);
-        }
-        Log::info() << "Scale dependent localization: band " << bandNames_[b]
-                    << (bandUsed_[b][jj] ? " used" : " not used") << " by obs space "
-                    << this->obspaces_[jj].obsname()
-                    << (oc.has(key) ? "" : " (its obs localizations)") << std::endl;
-      }
-      eckit::LocalConfiguration wrap;
-      wrap.set("observers", obsconfs);
-      const eckit::LocalConfiguration bandObsConf(wrap, "observers");
-      bandObsloc_.push_back(std::make_unique<ObsLocalizations_>(bandObsConf, this->obspaces_));
+      bandObsloc_.push_back(groupObsLocalizations("band obs localizations." + bandNames_[b],
+                                                  "Scale dependent localization: band " +
+                                                  bandNames_[b], bandUsed_[b]));
     }
     for (GeometryIterator_ i = this->geometry_.begin(); i != this->geometry_.end(); ++i) {
       this->sdlUpdate(bkg_pert, ana_pert, i);
     }
-    return;
-  }
-  if (!hybrid_ || staticLocMethod_.empty()) {
-    LocalEnsembleSolver<MODEL, OBS>::measurementUpdate(bkg_pert, ana_pert);
-    return;
-  }
-  if (this->useNergerRegulation()) {
-    throw eckit::NotImplemented("hybrid.static localization method with Nerger regulation",
-                                Here());
-  }
-  this->checkObsSpaceFinite();
-  this->prepareUpdate();
-  ASSERT(hybridActive_);
-  // static localizations: "static obs localizations" of each observer, else its
-  // "obs localizations"
-  std::vector<eckit::LocalConfiguration> obsconfs = this->observersconf_.getSubConfigurations();
-  for (eckit::LocalConfiguration & oc : obsconfs) {
-    if (oc.has("static obs localizations")) {
-      oc.set("obs localizations", oc.getSubConfigurations("static obs localizations"));
+  } else {
+    ASSERT(hybridActive_);
+    // "static obs localizations" of each observer, default its "obs localizations"
+    staticObsloc_ = groupObsLocalizations("static obs localizations",
+                                          "Hybrid: static part (method " + staticLocMethod_ + ")",
+                                          staticUsed_);
+    for (GeometryIterator_ i = this->geometry_.begin(); i != this->geometry_.end(); ++i) {
+      this->twoLocalizationUpdate(bkg_pert, ana_pert, i);
     }
-  }
-  eckit::LocalConfiguration wrap;
-  wrap.set("observers", obsconfs);
-  const eckit::LocalConfiguration staticObsConf(wrap, "observers");
-  staticObsloc_ = std::make_unique<ObsLocalizations_>(staticObsConf, this->obspaces_);
-  Log::info() << "Hybrid: separate static obs localization, method "
-              << staticLocMethod_ << std::endl;
-
-  for (GeometryIterator_ i = this->geometry_.begin(); i != this->geometry_.end(); ++i) {
-    this->twoLocalizationUpdate(bkg_pert, ana_pert, i);
   }
 }
 
@@ -1677,75 +1766,30 @@ template <typename MODEL, typename OBS>
 void AugmentedLocalEnsembleSolver<MODEL, OBS>::twoLocalizationUpdate(const IncrementSet_ & bkg_pert,
                                                            IncrementSet_ & ana_pert,
                                                            const GeometryIterator_ & i) {
-  // localization weights of both parts (missing outside each localization)
-  Departures_ locE(this->obspaces_);
-  locE.ones();
-  this->obsloc().computeLocalization(i, locE);
-  this->applyAssimilatedMask(locE);
-  Departures_ locS(this->obspaces_);
-  locS.ones();
-  staticObsloc_->computeLocalization(i, locS);
-  this->applyAssimilatedMask(locS);
-
-  // local observations: those of the broader localization, which must contain the other
-  size_t nmE = 0, nE = 0, nmS = 0, nS = 0;
-  const Eigen::VectorXd fEonS = alignLocalization(locE, locS, nmE, nE);
-  const Departures_ * support = &locS;
-  Eigen::VectorXd fE, fS;
-  if (nmE == nE) {
-    fE = fEonS;
-    fS = locS.packEigen(locS);
-  } else {
-    const Eigen::VectorXd fSonE = alignLocalization(locS, locE, nmS, nS);
-    if (nmS != nS) {
-      throw eckit::BadValue("hybrid: the static and ensemble obs localizations must be nested "
-                            "(one must contain all observations of the other)", Here());
-    }
-    if (staticLocMethod_ == "R") {
-      throw eckit::BadValue("hybrid.static localization method R needs the static obs "
-                            "localization to be at least as broad as the ensemble one", Here());
-    }
-    support = &locE;
-    fE = locE.packEigen(locE);
-    fS = fSonE;
-  }
-  const Eigen::VectorXd dy = this->omb_.packEigen(*support);
+  // local observations: the union of both localizations, weights a[0] (ensemble), a[1]
+  // (static); R localized for the method (Z: unlocalized, R: with max(rho_e, rho_s))
+  std::vector<Eigen::RowVectorXf> a;
+  const Departures_ support = localGroups(i, {&this->obsloc(), staticObsloc_.get()},
+                                          {nullptr, &staticUsed_}, staticLocMethod_, a);
+  const Eigen::VectorXd dy = this->omb_.packEigen(support);
   if (dy.size() == 0) {
     this->copyLocalIncrement(bkg_pert, i, ana_pert);
     return;
   }
-  ASSERT(fE.size() == dy.size() && fS.size() == dy.size());
-  const Eigen::MatrixXf Yb = this->Yb_->packEigen(*support);
-  const Eigen::MatrixXf HZ = this->HZb_->packEigen(*support);
-  const Eigen::MatrixXf HXs = HXs_->packEigen(*support);
-
-  // obs-space perturbations of both parts with their localization; R for the mean
-  Eigen::RowVectorXf wE(dy.size()), wS(dy.size());
-  Departures_ locR(*support);
-  if (staticLocMethod_ == "Z") {
-    wE = fE.cast<float>().transpose();
-    wS = fS.cast<float>().transpose();
-    locR.ones();
-    locR.mask(*support);              // unlocalized R on the local observations
-  } else {
-    for (Eigen::Index j = 0; j < dy.size(); ++j) {
-      wE[j] = fS[j] > 0.0 ? static_cast<float>(std::sqrt(fE[j] / fS[j])) : 0.0f;
-    }
-    wS.setOnes();                     // R-localization with the static weights
-  }
-  this->R_->localize(locR);
+  const Eigen::MatrixXf Yb = this->Yb_->packEigen(support);
+  const Eigen::MatrixXf HZ = this->HZb_->packEigen(support);
+  const Eigen::MatrixXf HXs = HXs_->packEigen(support);
   Eigen::MatrixXf Yc(HZ.rows() + HXs.rows(), HZ.cols());
-  Yc << ((static_cast<float>(colScaleDyn_) * HZ).array().rowwise() * wE.array()).matrix(),
-        ((static_cast<float>(colScaleStatic_) * HXs).array().rowwise() * wS.array()).matrix();
+  Yc << ((static_cast<float>(colScaleDyn_) * HZ).array().rowwise() * a[0].array()).matrix(),
+        ((static_cast<float>(colScaleStatic_) * HXs).array().rowwise() * a[1].array()).matrix();
 
-  if (pertUpdateHybrid_) {
-    // mean and members with the hybrid gain (R as above; YbOrig as the innovations)
-    const float sm = std::sqrt(this->inflopt_.getFloat("mult", 1.0));
-    oops::detGETKF_computeWeights(dy.cast<float>(), Yc, sm * Yb, *this->R_, 1.0f, useSVD_,
-                                  wa_, Wa_);
-  } else {
-    wa_ = hybridMeanWeights(dy, Yc, *this->R_);
-    // members: plain GETKF with the ensemble R-localization
+  augmentedWeights(dy, Yc, Yb, *this->R_);
+  if (!pertUpdateHybrid_) {
+    // members: plain GETKF/LETKF with the ensemble R-localization
+    Departures_ locE(this->obspaces_);
+    locE.ones();
+    this->obsloc().computeLocalization(i, locE);
+    this->applyAssimilatedMask(locE);
     const Eigen::VectorXd dyE = this->omb_.packEigen(locE);
     if (dyE.size() == 0) {
       Wa_ = Eigen::MatrixXf::Zero(nanal_, nens_);
@@ -1753,11 +1797,8 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::twoLocalizationUpdate(const Incre
       Departures_ locEr(locE);
       this->R_->localize(locEr);
       Eigen::VectorXf waDyn;
-      const float infl = this->inflopt_.getFloat("mult", 1.0);
-      const float sm = static_cast<float>(memberInflation());
-      oops::detGETKF_computeWeights(dyE.cast<float>(), sm * this->HZb_->packEigen(locE),
-                                    sm * this->Yb_->packEigen(locE), *this->R_,
-                                    inflateMembers_ ? 1.0f : infl, useSVD_, waDyn, Wa_);
+      columnWeights(dyE, this->HZb_->packEigen(locE), this->Yb_->packEigen(locE), *this->R_,
+                    waDyn);
     }
   }
   this->applyHybridWeights(bkg_pert, ana_pert, i);
@@ -1795,79 +1836,22 @@ template <typename MODEL, typename OBS>
 void AugmentedLocalEnsembleSolver<MODEL, OBS>::sdlUpdate(const IncrementSet_ & bkg_pert,
                                                IncrementSet_ & ana_pert,
                                                const GeometryIterator_ & i) {
-  const double miss = util::missingValue<double>();
   const size_t nb = bandPert_.size();
-  // localization weights of the residual (g = 0, "obs localizations") and of the bands
-  // (g = b + 1), serialized over all obs spaces; missing outside each localization
-  std::vector<std::vector<double>> w(nb + 1);
-  std::vector<size_t> sizes;
-  {
-    Departures_ loc(this->obspaces_);
-    loc.ones();
-    this->obsloc().computeLocalization(i, loc);
-    this->applyAssimilatedMask(loc);
-    sizes = loc.serialSizes();
-    for (size_t jj = 0; jj < loc.size(); ++jj) loc[jj].serialize(w[0]);
-  }
+  // local observations: the union of the localizations of the residual (g = 0, "obs
+  // localizations") and of the bands (g = b + 1); weights a[g]; R localized for the method
+  std::vector<const ObsLocalizations_ *> locs{&this->obsloc()};
+  std::vector<const std::vector<bool> *> used{nullptr};
   for (size_t b = 0; b < nb; ++b) {
-    Departures_ loc(this->obspaces_);
-    loc.ones();
-    bandObsloc_[b]->computeLocalization(i, loc);
-    this->applyAssimilatedMask(loc);
-    for (size_t jj = 0; jj < loc.size(); ++jj) {
-      if (bandUsed_[b][jj]) {
-        loc[jj].serialize(w[b + 1]);
-      } else {
-        w[b + 1].insert(w[b + 1].end(), sizes[jj], miss);
-      }
-    }
+    locs.push_back(bandObsloc_[b].get());
+    used.push_back(&bandUsed_[b]);
   }
-  const size_t ntot = w[0].size();
-  // local observations: those within any band's localization; rho_max = max_b rho_b
-  std::vector<double> ref(ntot, miss);
-  for (size_t g = 0; g <= nb; ++g) {
-    ASSERT(w[g].size() == ntot);
-    for (size_t n = 0; n < ntot; ++n) {
-      if (w[g][n] != miss) ref[n] = (ref[n] == miss) ? w[g][n] : std::max(ref[n], w[g][n]);
-    }
-  }
-  Departures_ support(this->obspaces_);
-  {
-    size_t idx = 0;
-    for (size_t jj = 0; jj < support.size(); ++jj) support[jj].deserialize(ref, idx);
-  }
+  std::vector<Eigen::RowVectorXf> a;
+  const Departures_ support = localGroups(i, locs, used, sdlMethod_, a);
   const Eigen::VectorXd dy = this->omb_.packEigen(support);
   if (dy.size() == 0) {
     this->copyLocalIncrement(bkg_pert, i, ana_pert);
     return;
   }
-  // band weights on the local observations (packEigen order), 0 where a band has none
-  std::vector<Eigen::RowVectorXf> a(nb + 1);
-  for (size_t g = 0; g <= nb; ++g) {
-    std::vector<double> v(ntot, miss);
-    for (size_t n = 0; n < ntot; ++n) {
-      if (ref[n] == miss) continue;
-      const double rho = (w[g][n] == miss) ? 0.0 : w[g][n];
-      if (sdlMethod_ == "Z") {
-        v[n] = rho;
-      } else {
-        v[n] = (ref[n] > 0.0) ? std::sqrt(rho / ref[n]) : 0.0;
-      }
-    }
-    Departures_ dv(this->obspaces_);
-    size_t idx = 0;
-    for (size_t jj = 0; jj < dv.size(); ++jj) dv[jj].deserialize(v, idx);
-    const Eigen::VectorXd pv = dv.packEigen(support);
-    ASSERT(pv.size() == dy.size());
-    a[g] = pv.cast<float>().transpose();
-  }
-  // R: unlocalized (Z) or localized with rho_max (R)
-  Departures_ locR(support);
-  if (sdlMethod_ == "Z") {
-    locR.ones();
-    locR.mask(support);
-  }
-  this->R_->localize(locR);
 
   // summed obs-space columns  y_jk = a_res o H(E_k o x_res,j) + sum_b a_b o H(E_bk o x_bj)
   const Eigen::MatrixXf HZres = this->HZb_->packEigen(support);
@@ -1883,14 +1867,10 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::sdlUpdate(const IncrementSet_ & b
     }
   }
   const Eigen::MatrixXf Yb = this->Yb_->packEigen(support);
-  // GETKF weights with the summed columns (eigenproblem of size neig*k, as without SDL);
-  // inflated member update (LETKF): gain form on the inflated prior, sm = sqrt(mult) in the
-  // columns (mean and members), weights with mult 1
-  const float infl = this->inflopt_.getFloat("mult", 1.0);
+  // GETKF/LETKF weights with the summed columns (eigenproblem of size neig*k, as without SDL);
+  // with the inflated member update (LETKF) sm = sqrt(mult) also scales the model-space columns
+  columnWeights(dy, Yc, Yb, *this->R_, wa_);
   const double sm = memberInflation();
-  const float smf = static_cast<float>(sm);
-  oops::detGETKF_computeWeights(dy.cast<float>(), smf * Yc, smf * Yb, *this->R_,
-                                inflateMembers_ ? 1.0f : infl, useSVD_, wa_, Wa_);
 
   for (size_t itime = 0; itime < bkg_pert.time_size(); ++itime) {
     Eigen::MatrixXd Xb;

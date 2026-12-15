@@ -240,3 +240,28 @@ validation with the extensions.
   (`maskWithSolverPerturbations`), as it is without a control.
 * `read HX from disk`: missing values in the read modulated H(x) now remove the observation from
   the assimilated mask, as when they are computed.
+
+## Code structure of AugmentedLocalEnsembleSolver (2026-12-15)
+
+* Setup: `setupHybrid`, `setupScaleBands` (constructor), with the checks shared by both
+  extensions in `requireExtensionSupport` (no Fortran core, no cross validation, 3D).
+* Reading anomalies: `readAnomalies` (full states minus their mean, or perturbation files with
+  the mean removed) and `onIncrementVariables` (subset on the full increment layout), shared by
+  the static members and the scale bands. `static members` (full states) now also honour
+  `static perturbation variables`.
+* Obs-space column perturbations (modulated or member columns, static, raw static, bands) are
+  listed once (`columnPerturbations`) for the finite checks, the masking and the control mask.
+* Several observation localizations: `groupObsLocalizations` (per-observer key, an empty list =
+  the group does not see that obs space) and `localGroups` (local observations = the union of
+  the groups' localizations; weights rho_g for Z, sqrt(rho_g / rho_max) with R localized by
+  rho_max = max_g rho_g for R), shared by the scale bands and the separate static
+  localization. Consequences for `hybrid.static localization method`: the two localizations no
+  longer need to be nested; for `R`, R is localized with max(rho_e, rho_s) (identical to the
+  previous form when the static localization is the broader one, and no weight above 1
+  otherwise); `static obs localizations: []` means the static part does not see that obs space.
+* Weights: `augmentedWeights` (hybrid columns: mean, and members for `perturbation update:
+  hybrid`) and `columnWeights` (plain GETKF/LETKF weights with either inflation form), shared by
+  the single-localization hybrid, the two-localization hybrid and SDL.
+* Only the members the derived solvers use are protected (`Wa_`, `wa_`, `nens_`, `vertloc_`,
+  `neig_`, `nanal_`, `useSVD_`, `HZb_`, `hybridActive`, `hybridLocalUpdate`); the hybrid and
+  SDL state is private.
