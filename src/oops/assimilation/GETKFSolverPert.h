@@ -39,6 +39,9 @@ class StochasticGETKF : public DeterministicGETKF<MODEL, OBS> {
   typedef VerticalLocEV<MODEL>        VerticalLocEV_;
 
  public:
+  /// the stochastic update has its own local update (no sparse localization path)
+  bool sparseLocalUpdateAvailable() const override {return false;}
+
   static const std::string classname() {return "oops::StochasticGETKF";}
   /// Constructor (instantiate GETKFSolver, eival and eivec)
   StochasticGETKF(ObsSpaces_ &, const Geometry_ &, const eckit::Configuration &, size_t,

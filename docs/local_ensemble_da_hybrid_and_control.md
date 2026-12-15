@@ -277,3 +277,30 @@ validation with the extensions.
   indices (no Departures per group and grid point).
 * Finite checks of the column ensembles: each task checks its values (`allFinite`), one
   reduction per ensemble instead of one global dot product per column and obs space.
+
+## Sparse localization (2026-12-15)
+
+`local ensemble DA.sparse localization: true` (default false) builds each grid point's local
+observations as serial indices and factors, without the dense obs-space vectors of the default
+loop (a new Departures per grid point, `ones`, the localization over all observations, the
+assimilated mask, the packing of omb and the localization of the full R; each O(task
+observations)):
+
+* UFO (fork, `mpas-jedi-4.0.1`, fe092ec): `ObsLocalizationBase::computeLocalizationSparse`;
+  horizontal localizations (box car, GC99, SOAR; KD-tree or brute force, `max nobs`) return
+  the KD-tree's local observations and factors; vertical localizations (incl. `channel
+  dependent vertical coordinate`) filter and multiply that list. A vertical localization as the
+  first (or only) localization of an obs space, or with `max nobs`, has no sparse form: that
+  obs space uses the dense form (only that obs space).
+* oops: `ObsLocalization` forwards it when the model's localization has it (SFINAE; other
+  models: dense); `ObsLocalizations::computeLocalizationSparse` chains an obs space's
+  localizations; `LocalEnsembleSolver::localObservations` (sparse or dense per obs space,
+  restricted to the assimilated observations) and `gatherLocal` (y - H(x) and the R-localized
+  inverse variances from omb_ and the assimilated mask serialized once per update);
+  `LocalDiagonalR` gives the ETKF linear algebra the local R directly.
+* Deterministic LETKF and GETKF (plain and hybrid) use it in the common loop
+  (`sparseLocalUpdate`); the scale bands and the separate static localization always build
+  their local observations this way (dense form unless `sparse localization`). Not with Nerger
+  regulation or LETKF cross validation (dense loop), not for the stochastic solvers.
+* `check sparse localization: true` also runs the dense form at every grid point and stops if
+  the local observations, innovations or inverse variances differ (for testing; slow).

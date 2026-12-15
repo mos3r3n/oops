@@ -22,6 +22,7 @@
 #include "eckit/config/Configuration.h"
 #include "eckit/config/LocalConfiguration.h"
 #include "eckit/exception/Exceptions.h"
+#include "oops/assimilation/LocalObservations.h"
 #include "oops/assimilation/SubensembleSplitter.h"
 #include "oops/base/Departures.h"
 #include "oops/base/DeparturesEnsemble.h"
@@ -47,6 +48,7 @@
 #include "oops/interface/ObsDataVector.h"
 #include "oops/util/abor1_cpp.h"
 #include "oops/util/Logger.h"
+#include "oops/util/missingValues.h"
 
 namespace oops {
   class Variables;
@@ -152,6 +154,16 @@ class LocalEnsembleSolver {
                                  const GeometryIterator_ &,
                                  IncrementSet_ &) = 0;
 
+  /// Local update at grid point \p i from the local observations \p lo (sparse localization,
+  /// "local ensemble DA.sparse localization"); only for solvers that return true from
+  /// sparseLocalUpdateAvailable
+  virtual void sparseLocalUpdate(const LocalObservations &, const IncrementSet_ &,
+                                 const GeometryIterator_ &, IncrementSet_ &) {
+    throw eckit::NotImplemented("sparse local update not implemented for this solver", Here());
+  }
+  /// The solver implements sparseLocalUpdate for the current options
+  virtual bool sparseLocalUpdateAvailable() const {return false;}
+
   /// copy \p an[\p i] = \p bg[\p i] (e.g. when there are no local observations to update state)
   virtual void copyLocalIncrement(const IncrementSet_ & bg,
                                   const GeometryIterator_ & i,
@@ -195,6 +207,28 @@ class LocalEnsembleSolver {
   std::unique_ptr<oops::SubensembleSplitter> SubensembleSplitter_;  ///< pointer to splitter
 
   bool useNergerRegulation_;  ///< toggle for Nerger observation localisation regulation
+
+  // ---- local observations without the dense obs-space vectors (sparse localization) ----
+  bool sparseLoc_ = false;     ///< "local ensemble DA.sparse localization"
+  bool checkSparse_ = false;   ///< "local ensemble DA.check sparse localization"
+  std::vector<std::vector<double>> ombSerial_;    ///< omb_ serialized per obs space
+  std::vector<std::vector<double>> ivarSerial_;   ///< invVarR_ (assimilated mask) serialized
+  std::unique_ptr<Departures_> denseLoc_;         ///< work vector of the dense fallback
+
+  /// Serialize omb_ and the assimilated inverse variances (once, before the grid-point loop)
+  void prepareLocalObservations();
+  /// Local observations of grid point \p i under \p loc, restricted to the obs spaces with
+  /// \p used (null: all) and to the assimilated observations: serial indices per obs space
+  /// (increasing) and their localization factors. Sparse localization where the obs space's
+  /// localizations have it (and "sparse localization" is on), else the dense form for that
+  /// obs space.
+  void localObservations(const GeometryIterator_ & i, const ObsLocalizations_ & loc,
+                         const std::vector<bool> * used,
+                         std::vector<std::vector<size_t>> & idx,
+                         std::vector<std::vector<double>> & rho);
+  /// y - H(x) and the inverse variances times \p rhoR (R-localization) on \p idx
+  LocalObservations gatherLocal(const std::vector<std::vector<size_t>> & idx,
+                                const std::vector<std::vector<double>> & rhoR) const;
 
   void checkFiniteDepartures(const Departures_ & dep, const std::string & what) const {
     for (size_t jj = 0; jj < dep.size(); ++jj) {
@@ -320,6 +354,13 @@ LocalEnsembleSolver<MODEL, OBS>::LocalEnsembleSolver(ObsSpaces_ & obspaces,
     unperturbedIdx_ = -1;  // no unperturbed member
   }
   useNergerRegulation_ = config.getBool("local ensemble DA.use nerger regulation", false);
+  sparseLoc_ = config.getBool("local ensemble DA.sparse localization", false);
+  checkSparse_ = config.getBool("local ensemble DA.check sparse localization", false);
+  if (sparseLoc_) {
+    Log::info() << "Sparse localization: local observations from the localizations' sparse "
+                << "form where available" << (checkSparse_ ? ", checked against the dense form"
+                                                         : "") << std::endl;
+  }
   Log::info() << "Nerger et al. (2012) observation localization regulation: " <<
                  (useNergerRegulation_ ? "ON" : "OFF (default)") << std::endl;
   Log::info() << "Multiplicative inflation will be applied with multCoeff=" <<
@@ -411,6 +452,40 @@ void LocalEnsembleSolver<MODEL, OBS>::measurementUpdate
 (const IncrementSet_ & bkg_pert, IncrementSet_ & ana_pert) {
   this->checkObsSpaceFinite();
   this->prepareUpdate();
+  if (sparseLoc_ && !useNergerRegulation_ && this->sparseLocalUpdateAvailable()) {
+    // local observations as indices and factors, without the dense obs-space vectors
+    prepareLocalObservations();
+    std::vector<std::vector<size_t>> idx;
+    std::vector<std::vector<double>> rho;
+    for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
+      localObservations(i, this->obsloc(), nullptr, idx, rho);
+      const LocalObservations lo = gatherLocal(idx, rho);
+      if (checkSparse_) {
+        Departures_ locvector(this->obspaces_);
+        locvector.ones();
+        this->obsloc().computeLocalization(i, locvector);
+        this->applyAssimilatedMask(locvector);
+        const Eigen::VectorXd dyDense = this->omb_.packEigen(locvector);
+        R_->localize(locvector);
+        const Eigen::VectorXd ivDense = R_->local_invVarR();
+        if (dyDense.size() != lo.dy.size() || ivDense.size() != lo.invVar.size() ||
+            (lo.size() > 0 && ((dyDense - lo.dy).cwiseAbs().maxCoeff() >
+                                 1.0e-12 * (1.0 + dyDense.cwiseAbs().maxCoeff()) ||
+                               (ivDense - lo.invVar).cwiseAbs().maxCoeff() >
+                                 1.0e-8 * (1.0 + ivDense.cwiseAbs().maxCoeff())))) {
+          throw eckit::BadValue("sparse localization differs from the dense form at a grid "
+                                "point: " + std::to_string(lo.size()) + " vs " +
+                                std::to_string(dyDense.size()) + " local observations", Here());
+        }
+      }
+      if (lo.size() == 0) {
+        this->copyLocalIncrement(bkg_pert, i, ana_pert);
+      } else {
+        this->sparseLocalUpdate(lo, bkg_pert, i, ana_pert);
+      }
+    }
+    return;
+  }
   for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
     // create the local subset of observations
     Departures_ locvector(this->obspaces_);
@@ -443,6 +518,104 @@ void LocalEnsembleSolver<MODEL, OBS>::measurementUpdate
   }
 }
 }
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void LocalEnsembleSolver<MODEL, OBS>::prepareLocalObservations() {
+  util::Timer timer(classname(), "prepareLocalObservations");
+  ombSerial_.assign(obspaces_.size(), std::vector<double>());
+  ivarSerial_.assign(obspaces_.size(), std::vector<double>());
+  for (size_t jj = 0; jj < obspaces_.size(); ++jj) {
+    omb_[jj].serialize(ombSerial_[jj]);
+    (*invVarR_)[jj].serialize(ivarSerial_[jj]);
+    ASSERT(ombSerial_[jj].size() == ivarSerial_[jj].size());
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void LocalEnsembleSolver<MODEL, OBS>::localObservations(const GeometryIterator_ & i,
+                                                        const ObsLocalizations_ & loc,
+                                                        const std::vector<bool> * used,
+                                                        std::vector<std::vector<size_t>> & idx,
+                                                        std::vector<std::vector<double>> & rho) {
+  const double miss = util::missingValue<double>();
+  const size_t nspaces = obspaces_.size();
+  ASSERT(ombSerial_.size() == nspaces);
+  idx.assign(nspaces, std::vector<size_t>());
+  rho.assign(nspaces, std::vector<double>());
+  std::vector<size_t> index;
+  std::vector<double> value;
+  std::vector<double> dense;
+  for (size_t jj = 0; jj < nspaces; ++jj) {
+    if (used && !(*used)[jj]) continue;
+    const std::vector<double> & omb = ombSerial_[jj];
+    const std::vector<double> & ivar = ivarSerial_[jj];
+    auto assimilated = [&](size_t n) {return ivar[n] != miss && omb[n] != miss;};
+    size_t size = 0;
+    if (sparseLoc_ && loc.computeLocalizationSparse(i, jj, index, value, size)) {
+      if (size != omb.size()) {
+        throw eckit::BadValue("sparse localization: obs space " + obspaces_[jj].obsname() +
+                              " has " + std::to_string(omb.size()) + " values, the "
+                              "localization " + std::to_string(size), Here());
+      }
+      idx[jj].reserve(index.size());
+      rho[jj].reserve(index.size());
+      for (size_t k = 0; k < index.size(); ++k) {
+        ASSERT(k == 0 || index[k] > index[k - 1]);
+        if (assimilated(index[k])) {
+          idx[jj].push_back(index[k]);
+          rho[jj].push_back(value[k]);
+        }
+      }
+    } else {
+      // dense form, this obs space only
+      if (!denseLoc_) {
+        denseLoc_ = std::make_unique<Departures_>(obspaces_);
+      }
+      loc.computeLocalization(i, jj, (*denseLoc_)[jj]);
+      dense.clear();
+      (*denseLoc_)[jj].serialize(dense);
+      ASSERT(dense.size() == omb.size());
+      for (size_t n = 0; n < dense.size(); ++n) {
+        if (dense[n] != miss && assimilated(n)) {
+          idx[jj].push_back(n);
+          rho[jj].push_back(dense[n]);
+        }
+      }
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+LocalObservations LocalEnsembleSolver<MODEL, OBS>::gatherLocal(
+    const std::vector<std::vector<size_t>> & idx,
+    const std::vector<std::vector<double>> & rhoR) const {
+  LocalObservations lo;
+  lo.idx = idx;
+  size_t n = 0;
+  for (const auto & v : idx) n += v.size();
+  lo.dy.resize(n);
+  lo.invVar.resize(n);
+  size_t col = 0;
+  for (size_t jj = 0; jj < idx.size(); ++jj) {
+    ASSERT(rhoR[jj].size() == idx[jj].size());
+    for (size_t k = 0; k < idx[jj].size(); ++k) {
+      if (!(rhoR[jj][k] > 0.0)) {
+        throw eckit::BadValue("Localization weights must be positive (observation of obs space "
+                              + obspaces_[jj].obsname() + ")", Here());
+      }
+      lo.dy[col] = ombSerial_[jj][idx[jj][k]];
+      lo.invVar[col] = rhoR[jj][k] * ivarSerial_[jj][idx[jj][k]];
+      ++col;
+    }
+  }
+  return lo;
+}
+
 // -----------------------------------------------------------------------------
 
 template <typename MODEL, typename OBS>

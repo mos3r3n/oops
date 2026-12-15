@@ -37,6 +37,9 @@ class StochasticLETKF : public DeterministicLETKF<MODEL, OBS> {
   typedef StateSet<MODEL>             StateSet_;
 
  public:
+  /// the stochastic update has its own local update (no sparse localization path)
+  bool sparseLocalUpdateAvailable() const override {return false;}
+
   static const std::string classname() {return "oops::StochasticLETKF";}
 
   /// Constructor (instantiate LETKFSolver)

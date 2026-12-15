@@ -21,6 +21,7 @@
 #include "oops/assimilation/AugmentedLocalEnsembleSolver.h"
 #include "oops/assimilation/ETKFLinearAlgebra.h"
 #include "oops/assimilation/gletkfInterface.h"
+#include "oops/assimilation/LocalObservations.h"
 #include "oops/base/Departures.h"
 #include "oops/base/DeparturesEnsemble.h"
 #include "oops/base/Geometry.h"
@@ -78,6 +79,11 @@ class DeterministicLETKF : public AugmentedLocalEnsembleSolver<MODEL, OBS> {
 
   using Base_::measurementUpdate;
 
+  /// Sparse localization: local update from the local observations (plain or hybrid)
+  void sparseLocalUpdate(const LocalObservations &, const IncrementSet_ &,
+                         const GeometryIterator_ &, IncrementSet_ &) override;
+  bool sparseLocalUpdateAvailable() const override {return !this->doCrossValidation;}
+
   /// KF update + posterior inflation at a grid point location (GeometryIterator_);
   /// the hybrid update when the static ensemble is in use
   void measurementUpdate(const Eigen::VectorXd &,
@@ -97,6 +103,9 @@ class DeterministicLETKF : public AugmentedLocalEnsembleSolver<MODEL, OBS> {
   void computeWeights(const Eigen::VectorXd & omb,
                       const Eigen::MatrixXf & Yb,
                       const ObsErrors_ & R);
+  /// computeWeights for any local R (ObsErrors_ or LocalDiagonalR)
+  template <typename OBSERR>
+  void letkfWeights(const Eigen::VectorXd & omb, const Eigen::MatrixXf & Yb, const OBSERR & R);
 
   /// Computes weights for ensemble update with local observations
   /// for a given set of projection matrices
@@ -226,6 +235,16 @@ template <typename MODEL, typename OBS>
 void DeterministicLETKF<MODEL, OBS>::computeWeights(const Eigen::VectorXd & dy,
                                                     const Eigen::MatrixXf & Yb,
                                                     const ObsErrors_ & R) {
+  this->letkfWeights(dy, Yb, R);
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+template <typename OBSERR>
+void DeterministicLETKF<MODEL, OBS>::letkfWeights(const Eigen::VectorXd & dy,
+                                                  const Eigen::MatrixXf & Yb,
+                                                  const OBSERR & R) {
   // compute transformation matrix, save in Wa_, wa_
   // uses C++ eigen interface
   // implements LETKF from Hunt et al. 2007
@@ -255,6 +274,22 @@ void DeterministicLETKF<MODEL, OBS>::computeWeights(const Eigen::VectorXd & dy,
   }
 }
 
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void DeterministicLETKF<MODEL, OBS>::sparseLocalUpdate(const LocalObservations & lo,
+                                                       const IncrementSet_ & bkg_pert,
+                                                       const GeometryIterator_ & i,
+                                                       IncrementSet_ & ana_pert) {
+  if (this->hybridActive()) {
+    this->hybridLocalUpdate(lo, bkg_pert, i, ana_pert);
+    return;
+  }
+  const Eigen::MatrixXf Yb = (this->Yb_)->packEigen(lo.idx);
+  this->letkfWeights(lo.dy, Yb, LocalDiagonalR(lo.invVar));
+  this->applyWeights(bkg_pert, ana_pert, i);
+}
 // -----------------------------------------------------------------------------
 
 template <typename MODEL, typename OBS>

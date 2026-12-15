@@ -20,6 +20,7 @@
 #include "oops/assimilation/AugmentedLocalEnsembleSolver.h"
 #include "oops/assimilation/ETKFLinearAlgebra.h"
 #include "oops/assimilation/gletkfInterface.h"
+#include "oops/assimilation/LocalObservations.h"
 #include "oops/base/Departures.h"
 #include "oops/base/Geometry.h"
 #include "oops/base/IncrementSet.h"
@@ -73,6 +74,11 @@ class DeterministicGETKF : public AugmentedLocalEnsembleSolver<MODEL, OBS> {
 
   using Base_::measurementUpdate;
 
+  /// Sparse localization: local update from the local observations (plain or hybrid)
+  void sparseLocalUpdate(const LocalObservations &, const IncrementSet_ &,
+                         const GeometryIterator_ &, IncrementSet_ &) override;
+  bool sparseLocalUpdateAvailable() const override {return true;}
+
   /// entire KF update (computeWeights+applyWeights) for a grid point GeometryIterator_;
   /// the hybrid update when the static ensemble is in use
   void measurementUpdate(const Eigen::VectorXd &,
@@ -96,6 +102,11 @@ class DeterministicGETKF : public AugmentedLocalEnsembleSolver<MODEL, OBS> {
                               const Eigen::MatrixXf & Yb,
                               const Eigen::MatrixXf & YbOrig,
                               const ObsErrors_ & R);
+
+  /// computeWeights for any local R (ObsErrors_ or LocalDiagonalR)
+  template <typename OBSERR>
+  void getkfWeights(const Eigen::VectorXd & omb, const Eigen::MatrixXf & Yb,
+                    const Eigen::MatrixXf & YbOrig, const OBSERR & R);
 
   /// Applies weights and adds posterior inflation
   virtual void applyWeights(const IncrementSet_ &,
@@ -141,6 +152,17 @@ void DeterministicGETKF<MODEL, OBS>::computeWeights(const Eigen::VectorXd & dy,
                                                     const Eigen::MatrixXf & Yb,
                                                     const Eigen::MatrixXf & YbOrig,
                                                     const ObsErrors_ & R) {
+  this->getkfWeights(dy, Yb, YbOrig, R);
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+template <typename OBSERR>
+void DeterministicGETKF<MODEL, OBS>::getkfWeights(const Eigen::VectorXd & dy,
+                                                  const Eigen::MatrixXf & Yb,
+                                                  const Eigen::MatrixXf & YbOrig,
+                                                  const OBSERR & R) {
   // compute transformation matrix, save in Wa_, wa_
   // Yb(nobs,neig*nens), YbOrig(nobs,nens)
   util::Timer timer(classname(), "computeWeights");
@@ -167,6 +189,23 @@ void DeterministicGETKF<MODEL, OBS>::computeWeights(const Eigen::VectorXd & dy,
   }
 }
 
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void DeterministicGETKF<MODEL, OBS>::sparseLocalUpdate(const LocalObservations & lo,
+                                                       const IncrementSet_ & bkg_pert,
+                                                       const GeometryIterator_ & i,
+                                                       IncrementSet_ & ana_pert) {
+  if (this->hybridActive()) {
+    this->hybridLocalUpdate(lo, bkg_pert, i, ana_pert);
+    return;
+  }
+  const Eigen::MatrixXf Yb = (this->Yb_)->packEigen(lo.idx);
+  const Eigen::MatrixXf HZ = (this->HZb_)->packEigen(lo.idx);
+  this->getkfWeights(lo.dy, HZ, Yb, LocalDiagonalR(lo.invVar));
+  this->applyWeights(bkg_pert, ana_pert, i);
+}
 // -----------------------------------------------------------------------------
 
 template <typename MODEL, typename OBS>

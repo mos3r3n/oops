@@ -44,6 +44,41 @@ class ObsLocalizations : public util::Printable,
   double computeLocalization(const eckit::geometry::Point3 & point1,
                              const eckit::geometry::Point3 & point2) const;
 
+  /// Dense localization of obs space \p jj only (as computeLocalization does for all)
+  template <typename OBSVECTOR>
+  void computeLocalization(const GeometryIterator_ & point, size_t jj,
+                           OBSVECTOR & locfactor) const {
+    locfactor.ones();
+    for (size_t oli = 0; oli < local_[jj].size(); ++oli) {
+      if (local_[jj][oli]) local_[jj][oli]->computeLocalization(point, locfactor);
+    }
+  }
+
+  /// Sparse localization of obs space \p jj: the local observations as ObsVector element
+  /// indices (increasing) and their factors, chained over the obs space's localizations.
+  /// Returns false if any of them has no sparse form, or there is none (all observations would
+  /// be local): the caller then uses the dense form. \p size: length of the dense vector.
+  bool computeLocalizationSparse(const GeometryIterator_ & point, size_t jj,
+                                 std::vector<size_t> & index, std::vector<double> & value,
+                                 size_t & size) const {
+    index.clear();
+    value.clear();
+    if (local_[jj].empty()) return false;
+    for (size_t oli = 0; oli < local_[jj].size(); ++oli) {
+      if (!local_[jj][oli]) return false;
+      size_t sz = 0;
+      if (!local_[jj][oli]->computeLocalizationSparse(point, index, value, oli == 0, sz)) {
+        return false;
+      }
+      if (oli == 0) {
+        size = sz;
+      } else if (sz != size) {
+        return false;
+      }
+    }
+    return true;
+  }
+
  private:
   void print(std::ostream &) const;
   std::vector< std::vector<std::unique_ptr<ObsLocalization_> >> local_;

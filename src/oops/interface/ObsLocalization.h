@@ -10,6 +10,9 @@
 #include <memory>
 #include <ostream>
 #include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
 #include <boost/noncopyable.hpp>
 
 #include "eckit/config/Configuration.h"
@@ -19,6 +22,19 @@
 #include "oops/util/Printable.h"
 
 namespace oops {
+
+namespace detail {
+/// MODEL::ObsLocalization has computeLocalizationSparse (e.g. UFO); other models use the dense
+/// form only
+template <typename T, typename IT, typename = void>
+struct HasSparseObsLocalization : std::false_type {};
+template <typename T, typename IT>
+struct HasSparseObsLocalization<T, IT, std::void_t<decltype(
+    std::declval<const T &>().computeLocalizationSparse(
+        std::declval<const IT &>(), std::declval<std::vector<size_t> &>(),
+        std::declval<std::vector<double> &>(), true, std::declval<size_t &>()))>>
+  : std::true_type {};
+}  // namespace detail
 
 template<typename MODEL, typename OBS>
 class ObsLocalization : public util::Printable,
@@ -36,7 +52,28 @@ class ObsLocalization : public util::Printable,
   double computeLocalization(const eckit::geometry::Point3 &,
                              const eckit::geometry::Point3 &) const;
 
+  /// Sparse form: the local observations of \p giter as ObsVector element indices (increasing)
+  /// and their factors; \p select: first localization of the obs space (fill the list), else
+  /// filter it and multiply the factors; \p size: length of the dense vector. Returns false if
+  /// the model's localization has no sparse form (the caller uses the dense form).
+  bool computeLocalizationSparse(const Iterator_ & giter, std::vector<size_t> & index,
+                                 std::vector<double> & value, bool select, size_t & size) const {
+    util::Timer timer(name_, "computeLocalizationSparse");
+    return sparse(giter, index, value, select, size,
+                  detail::HasSparseObsLocalization<ObsLocalization_,
+                                                   typename MODEL::GeometryIterator>{});
+  }
+
  private:
+  bool sparse(const Iterator_ & giter, std::vector<size_t> & index, std::vector<double> & value,
+              bool select, size_t & size, std::true_type) const {
+    return obsloc_->computeLocalizationSparse(giter.geometryiter(), index, value, select, size);
+  }
+  bool sparse(const Iterator_ &, std::vector<size_t> &, std::vector<double> &, bool, size_t &,
+              std::false_type) const {
+    return false;
+  }
+
   void print(std::ostream &) const override;
 
   std::string name_;
