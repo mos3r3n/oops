@@ -53,6 +53,11 @@ namespace oops {
 ///                                      # space, variable, location and value, independent
 ///                                      # of the number of tasks
 ///     probit regression: true          # default false; QCEFF Part II (Anderson 2023)
+///     horizontal cutoff: 300.e3        # [m], optional: largest horizontal distance with a
+///                                      # nonzero localization (e.g. the GC99 lengthscale);
+///                                      # grid columns and observations are then searched in
+///                                      # a latitude band, for geometries with (lon, lat) in
+///                                      # degrees. Default: all are scanned
 ///     state bounds:                    # lower bounds of state variables (probit regression)
 ///     - variables: [qrain, qsnow, qgraupel]
 ///       lower bound: 0.0
@@ -156,6 +161,7 @@ class SequentialEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
 
   bool orderByLocation_;
   bool probit_;
+  double cutoff_;   ///< horizontal cutoff [m] for the spatial pruning (<= 0: none)
   std::vector<StateBound> stateBounds_;
 };
 
@@ -169,7 +175,7 @@ SequentialEnsembleSolver<MODEL, OBS>::SequentialEnsembleSolver(ObsSpaces_ & obsp
                                                      const StateSet_ & xbmean,
                                                      const Variables & incvars)
       : LocalEnsembleSolver<MODEL, OBS>(obspaces, geometry, config, nens, xbmean, incvars),
-        orderByLocation_(false), probit_(false)
+        orderByLocation_(false), probit_(false), cutoff_(0.0)
 {
   const eckit::LocalConfiguration seq = config.has("local ensemble DA.sequential") ?
       eckit::LocalConfiguration(config, "local ensemble DA.sequential") :
@@ -181,6 +187,7 @@ SequentialEnsembleSolver<MODEL, OBS>::SequentialEnsembleSolver(ObsSpaces_ & obsp
     throw eckit::BadValue("sequential: 'observation order' must be 'as read' or 'location'");
   }
   probit_ = seq.getBool("probit regression", false);
+  cutoff_ = seq.getDouble("horizontal cutoff", 0.0);
   if (seq.has("state bounds")) {
     for (const eckit::LocalConfiguration & bc : seq.getSubConfigurations("state bounds")) {
       stateBounds_.push_back({bc.getStringVector("variables"), bc.getDouble("lower bound"),
@@ -393,6 +400,57 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   const Eigen::Index nmem = yb.rows();
   const size_t ntimes = ana_pert.time_size();
 
+  // the local state ensemble of every grid point, packed once and kept in memory during the
+  // loop (one pack per point instead of one per point and observation), written back at the end
+  std::vector<std::vector<Eigen::MatrixXd>> Xc(gridIters.size(),
+                                               std::vector<Eigen::MatrixXd>(ntimes));
+  {
+    util::Timer timer(classname(), "packState");
+    for (size_t ig = 0; ig < gridIters.size(); ++ig) {
+      for (size_t itime = 0; itime < ntimes; ++itime) {
+        ana_pert.packEigen(Xc[ig][itime], gridIters[ig], itime);
+      }
+    }
+  }
+
+  // spatial pruning (optional): columns and local observations sorted by latitude; for an
+  // observation, only those within the latitude band of the cutoff, and within the cutoff by
+  // the haversine distance (1% margin), are passed to the localization
+  const double earthRadius = 6371229.0;
+  const double deg = 3.14159265358979323846 / 180.0;
+  const double cutAngle = cutoff_ > 0.0 ? 1.01 * cutoff_ / earthRadius : 0.0;
+  const double havCut = std::pow(std::sin(0.5 * std::min(cutAngle, 3.14159265358979323846)), 2);
+  auto withinCutoff = [&](const eckit::geometry::Point3 & a, const eckit::geometry::Point3 & b) {
+    const double dlat = (a[1] - b[1]) * deg, dlon = (a[0] - b[0]) * deg;
+    const double hav = std::pow(std::sin(0.5 * dlat), 2) + std::cos(a[1] * deg) *
+                       std::cos(b[1] * deg) * std::pow(std::sin(0.5 * dlon), 2);
+    return hav <= havCut;
+  };
+  std::vector<size_t> colByLat(columns.size()), obsByLat(nobs_local);
+  std::vector<double> colLat(columns.size()), obsLat(nobs_local);
+  std::iota(colByLat.begin(), colByLat.end(), 0);
+  std::iota(obsByLat.begin(), obsByLat.end(), 0);
+  if (cutoff_ > 0.0) {
+    std::sort(colByLat.begin(), colByLat.end(), [&](size_t a, size_t b) {
+      return columns[a].point[1] < columns[b].point[1];});
+    std::sort(obsByLat.begin(), obsByLat.end(), [&](size_t a, size_t b) {
+      return locations[a][1] < locations[b][1];});
+    for (size_t i = 0; i < colByLat.size(); ++i) colLat[i] = columns[colByLat[i]].point[1];
+    for (size_t i = 0; i < obsByLat.size(); ++i) obsLat[i] = locations[obsByLat[i]][1];
+  }
+  // range [first, last) of a latitude-sorted list within the band of an observation
+  auto band = [&](const std::vector<double> & lats, const double lat, size_t & first,
+                  size_t & last) {
+    if (cutoff_ <= 0.0) {
+      first = 0;
+      last = lats.size();
+      return;
+    }
+    const double dl = cutAngle / deg;
+    first = std::lower_bound(lats.begin(), lats.end(), lat - dl) - lats.begin();
+    last = std::upper_bound(lats.begin(), lats.end(), lat + dl) - lats.begin();
+  };
+
   // probit transforms: observations (local) and state (grid point, time, value).
   // Observation priors become full probit values (or full physical values where there is
   // no spread); the state holds probit values (or full physical values) until the end.
@@ -427,8 +485,8 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     for (size_t ig = 0; ig < gridIters.size(); ++ig) {
       stateT[ig].resize(ntimes);
       for (size_t itime = 0; itime < ntimes; ++itime) {
-        Eigen::MatrixXd X, M;
-        ana_pert.packEigen(X, gridIters[ig], itime);
+        Eigen::MatrixXd & X = Xc[ig][itime];
+        Eigen::MatrixXd M;
         meanInc->packEigen(M, gridIters[ig], itime);
         // variable of each value at this grid point
         const LocalIncrement gp = ana_pert(itime, 0).getLocal(gridIters[ig]);
@@ -459,7 +517,6 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
           for (Eigen::Index i = 0; i < nmem; ++i) X(iv, i) = z[i];
           ++nstate;
         }
-        ana_pert.setEigen(X, gridIters[ig], itime);
       }
     }
     size_t counts[4] = {nactive, static_cast<size_t>(nobs_local), nstateActive, nstate};
@@ -560,9 +617,14 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     // if there is no spread in the obs ensemble, skip it. otherwise, update the
     // subsequent obs ensembles and state ensemble
     if (yb_k_dev2 > 0.0) {
-      // iterate over all observation prior ensembles on this PE not assimilated yet
-      for (Eigen::Index jj = 0; jj < nobs_local; ++jj) {
+      // iterate over the observation prior ensembles on this PE not assimilated yet (within
+      // the latitude band of the cutoff, if given)
+      size_t ofirst, olast;
+      band(obsLat, y_location[1], ofirst, olast);
+      for (size_t io = ofirst; io < olast; ++io) {
+        const size_t jj = obsByLat[io];
         if (assimilated[jj]) continue;
+        if (cutoff_ > 0.0 && !withinCutoff(locations[jj], y_location)) continue;
         // calculate localization between the two obs, with the localization of the obs
         // space of the observation being assimilated (the product over all obs spaces made
         // it rho^(number of obs spaces))
@@ -593,7 +655,11 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
 
       // state ensemble update, column by column
       const bool obsHasVertical = !std::isnan(y_location[2]);
-      for (const Column & col : columns) {
+      size_t cfirst, clast;
+      band(colLat, y_location[1], cfirst, clast);
+      for (size_t ic = cfirst; ic < clast; ++ic) {
+        const Column & col = columns[colByLat[ic]];
+        if (cutoff_ > 0.0 && !withinCutoff(col.point, y_location)) continue;
         double hloc = -1.0;   // horizontal localization of the column (NaN third coordinate:
                               // no vertical part), for columns of more than one point
         if (col.members.size() > 1) {
@@ -601,46 +667,43 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
           if (hloc <= 0.0) continue;
         }
         for (const size_t ig : col.members) {
-          const GeometryIterator_ & geomItr = gridIters[ig];
           // calculate localization between this grid point and the observation
           // location, and skip update if localization <= 0.0
           const double localization = (hloc >= 0.0 && !obsHasVertical) ? hloc :
               this->obsloc().computeLocalization(gridPoints[ig], y_location, y_space);
           if (localization <= 0.0) continue;
 
-          // for each time
+          // for each time: the local state ensemble at this grid point (in memory)
           for (size_t itime = 0; itime < ntimes; ++itime) {
-            // get the local state ensemble at this grid point
-            // TODO(someone) this pack/set is inefficient, and (at least for QG) is
-            // a main source of unnecessary overhead.
-            Eigen::MatrixXd Xa;
-            ana_pert.packEigen(Xa, geomItr, itime);
+            Eigen::MatrixXd & Xa = Xc[ig][itime];
 
             // calculate the regression between observation and state ensembles.
-            Eigen::VectorXd beta = (Xa * yb_k_dev.cast<double>()) / yb_k_dev2;
+            const Eigen::VectorXd beta = (Xa * yb_k_dev.cast<double>()) / yb_k_dev2;
 
             // update the local state ensemble at this grid point
-            Xa += localization * beta * delta_y_k.transpose().cast<double>();
-            ana_pert.setEigen(Xa, geomItr, itime);
+            Xa.noalias() += localization * beta * delta_y_k.transpose().cast<double>();
           }
         }
       }  // end of state ensemble update
     }
   }
 
-  // back from probit space: physical values minus the mean (or control)
-  if (probit_) {
-    util::Timer timer(classname(), "inverseProbitTransforms");
+  // back from probit space (physical values minus the mean, or control), and write the
+  // local state ensembles back
+  {
+    util::Timer timer(classname(), "unpackState");
     for (size_t ig = 0; ig < gridIters.size(); ++ig) {
       for (size_t itime = 0; itime < ntimes; ++itime) {
-        Eigen::MatrixXd Z, M;
-        ana_pert.packEigen(Z, gridIters[ig], itime);
-        meanInc->packEigen(M, gridIters[ig], itime);
-        for (Eigen::Index iv = 0; iv < Z.rows(); ++iv) {
-          const qceff::RankHistogramTransform & T = stateT[ig][itime][iv];
-          for (Eigen::Index i = 0; i < nmem; ++i) {
-            const double x = T.active() ? T.value(Z(iv, i)) : Z(iv, i);
-            Z(iv, i) = x - M(iv, 0);
+        Eigen::MatrixXd & Z = Xc[ig][itime];
+        if (probit_) {
+          Eigen::MatrixXd M;
+          meanInc->packEigen(M, gridIters[ig], itime);
+          for (Eigen::Index iv = 0; iv < Z.rows(); ++iv) {
+            const qceff::RankHistogramTransform & T = stateT[ig][itime][iv];
+            for (Eigen::Index i = 0; i < nmem; ++i) {
+              const double x = T.active() ? T.value(Z(iv, i)) : Z(iv, i);
+              Z(iv, i) = x - M(iv, 0);
+            }
           }
         }
         ana_pert.setEigen(Z, gridIters[ig], itime);

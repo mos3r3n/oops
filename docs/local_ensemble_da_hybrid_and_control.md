@@ -515,3 +515,15 @@ horizontal location); for each observation the horizontal localization of a colu
 once (third coordinate NaN: no vertical part) and its points are visited only if it is > 0
 (exact: the localization is the product of the horizontal and vertical parts). Columns of one
 point (2D iterators, L95, QG) are unchanged.
+
+Speed-up 2 (2026-12-16):
+- The local state ensemble of every grid point is packed once before the loop and kept in
+  memory (one more copy of the ensemble), updated there and written back at the end, instead of
+  a pack and a set (Fortran getLocal/setLocal per member) per grid point and observation. The
+  probit transforms work on the same copy.
+- `sequential: horizontal cutoff: <m>` (optional; geometries with (lon, lat) in degrees):
+  columns and local observations are sorted by latitude; for an observation only those in the
+  latitude band of the cutoff and within it by the haversine distance (1% margin) are passed to
+  the localization. Exact if the cutoff is >= the largest distance with a nonzero localization
+  (e.g. the GC99 lengthscale): checked on 200000 random points and 300 queries incl. near a pole
+  (none missed). The MPAS-JEDI sequential ctests use it (5e6 m).
