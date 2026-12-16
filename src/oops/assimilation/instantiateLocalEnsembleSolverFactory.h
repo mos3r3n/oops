@@ -13,6 +13,7 @@
 #include "oops/assimilation/LETKFSolver.h"
 #include "oops/assimilation/LETKFSolverPert.h"
 #include "oops/assimilation/LocalEnsembleSolver.h"
+#include "oops/assimilation/LPFSolver.h"
 
 #include "oops/assimilation/EAKFSolver.h"
 #include "oops/assimilation/QCEFFSolver.h"
@@ -22,6 +23,8 @@ namespace oops {
 template <typename MODEL, typename OBS> void instantiateLocalEnsembleSolverFactory() {
   static LocalEnsembleSolverMaker<MODEL, OBS, DeterministicLETKF<MODEL, OBS> >
     makerLETKF_("Deterministic LETKF");
+  static LocalEnsembleSolverMaker<MODEL, OBS, LocalParticleFilter<MODEL, OBS> >
+    makerLPF_("LPF");
   static LocalEnsembleSolverMaker<MODEL, OBS, StochasticLETKF<MODEL, OBS> >
     makerLETKFPert_("Stochastic LETKF");
   static LocalEnsembleSolverMaker<MODEL, OBS, DeterministicGETKF<MODEL, OBS> >

@@ -580,3 +580,41 @@ Memory (2026-12-16): a probit transform keeps only the transform in use (rank hi
 nothing for values without prior spread, and the rank histogram frees its member-order
 quantiles after the prior probits (it keeps the sorted members and their quantiles: 2n doubles
 per transformed value).
+
+## Local particle filter in the LETKF framework (2026-12-16)
+
+`solver: LPF` (`LPFSolver.h`, weights in `LPFWeights.h`) derives from the deterministic LETKF
+and replaces only the local weights; local observations (dense or sparse localization,
+selection), applyWeights and posterior inflation are the LETKF's.
+
+```yaml
+local ensemble DA:
+  solver: LPF
+  lpf:
+    hybrid alpha: 0.5             # wa = a wa_PF + (1-a) wa_LETKF, Wa likewise; 1: pure PF
+    target effective size: 0.5    # Neff/N of each tempering step
+    max tempering steps: 5
+    random seed: 20261216         # rotations between tempering steps
+```
+
+- Weights: w_i ~ exp(-beta S_i), S_i = 1/2 sum_j (rho_j/sigma_j^2)(dy_j - Yb_ij)^2 (R-localized).
+- LNETF transform (Toedter and Ahrens 2015): mean weights w, perturbation transform
+  T = sqrt((N-1)/(1 - sum w^2)) (diag(w) - w w^T)^(1/2): the weighted mean and the unbiased
+  weighted covariance; equal weights leave the ensemble unchanged.
+- Adaptive tempering: each step takes the largest beta (of what is left) with Neff/N >= target
+  (bisection), updates the observation-space ensemble and composes the transforms; the last
+  allowed step takes the rest. Between steps a mean-preserving random rotation (Haar on the
+  complement of the ones vector, the same at every grid point and task) follows the transform:
+  without it the deterministic square root keeps the members' identities and biases the next
+  step (two half steps gave 0.49 instead of 0.68, the Kalman mean, in a Gaussian test; 0.71
+  with the rotations).
+- Prior inflation `mult` applies to the LETKF part only; hybrid covariance, scale-dependent
+  localization and cross validation are not supported (error).
+
+Checks (standalone, Eigen): flat likelihood -> identity (1e-15); one step reproduces the
+weighted mean and unbiased weighted covariance (3e-15); tempering keeps Neff/N >= target until
+the last allowed step; Gaussian, N = 400: mean 0.70/-0.30/0.19 against Kalman 0.67/-0.34/0.21.
+Toy local analyses (120 points, obs every 2, GC 6 points, N = 30, 40 trials), analysis RMSE:
+linear obs: LETKF 0.455, LPF 0.474, hybrid 0.5 0.459; rain-like max(x, 0): LETKF 0.685,
+LPF 0.661, hybrid 0.664 (prior 1.31). Cost of the weights per grid point (N = 30): 2.5-6 times
+the LETKF's (2-5 tempering steps, each an N x N eigendecomposition and products).

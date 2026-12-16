@@ -99,6 +99,7 @@ list( APPEND l95_test_input
   testinput/increment.yaml
   testinput/letkf_gsi.yaml
   testinput/letkf.yaml
+  testinput/lpf.yaml
   testinput/letkf_svd.yaml
   testinput/letkf_linearobserver.yaml
   testinput/letkf_linearobserver_crossvalid.yaml
@@ -855,6 +856,12 @@ ecbuild_add_test( TARGET oops_l95_letkf
                   OMP 2
                   TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
 
+# local particle filter in the LETKF framework (LNETF transform, tempering, hybrid with LETKF)
+ecbuild_add_test( TARGET oops_l95_lpf
+                  COMMAND l95_letkf.x
+                  ARGS testinput/lpf.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
 ecbuild_add_test( TARGET oops_l95_letkf_svd
                   COMMAND l95_letkf.x
                   ARGS testinput/letkf_svd.yaml
@@ -964,31 +971,31 @@ ecbuild_add_test( TARGET test_l95_sequential_enkf
 ecbuild_add_test( TARGET test_l95_qceff_normal
                   COMMAND l95_letkf.x
                   ARGS testinput/qceff_normal.yaml
-                  TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
 
 # QCEFF with the default rank histogram prior, shape from the ensemble
 ecbuild_add_test( TARGET test_l95_qceff_rhf
                   COMMAND l95_letkf.x
                   ARGS testinput/qceff_rhf.yaml
-                  TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
 
 # QCEFF, rank histogram, probit-space regression and observations sorted by location
 ecbuild_add_test( TARGET test_l95_qceff_probit
                   COMMAND l95_letkf.x
                   ARGS testinput/qceff_probit.yaml
-                  TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
 
 # QCEFF with the kernel density estimate prior (DART kde_distribution_mod)
 ecbuild_add_test( TARGET test_l95_qceff_kde
                   COMMAND l95_letkf.x
                   ARGS testinput/qceff_kde.yaml
-                  TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
 
 # QCEFF with a gamma prior
 ecbuild_add_test( TARGET test_l95_qceff_gamma
                   COMMAND l95_letkf.x
                   ARGS testinput/qceff_gamma.yaml
-                  TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
 
 #####################################################################
 # tests with simplified L95

@@ -77,6 +77,8 @@ list(
   oops/assimilation/LETKFSolverPert.h
   oops/assimilation/LocalEnsembleSolver.h
   oops/assimilation/LocalObservations.h
+  oops/assimilation/LPFSolver.h
+  oops/assimilation/LPFWeights.h
   oops/assimilation/Minimizer.h
   oops/assimilation/MinimizerUtils.cc
   oops/assimilation/MinimizerUtils.h
