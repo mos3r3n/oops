@@ -29,7 +29,7 @@ observations:
     obs operator: {}
 
 driver:
-  do test prints: false
+  do test prints: true
 
 local ensemble DA:
   solver: QCEFF
@@ -43,3 +43,7 @@ output:
   date: *date
   exp: qceff_rhf.%{member}%
   type: an
+
+test:
+  reference filename: testoutput/qceff_rhf.test
+  test output filename: testoutput/qceff_rhf.out
