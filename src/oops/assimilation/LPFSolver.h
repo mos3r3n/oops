@@ -17,6 +17,7 @@
 #include "eckit/config/LocalConfiguration.h"
 #include "eckit/exception/Exceptions.h"
 
+#include "oops/assimilation/ETKFLinearAlgebra.h"
 #include "oops/assimilation/LETKFSolver.h"
 #include "oops/assimilation/LocalObservations.h"
 #include "oops/assimilation/LPFWeights.h"
@@ -33,6 +34,13 @@ namespace oops {
 /// Everything else is the LETKF's: local observations (dense or sparse localization, local
 /// observation selection), posterior inflation (RTPP, RTPS); prior inflation ("mult") applies
 /// to the LETKF part only.
+///
+/// With a hybrid covariance or scale-dependent localization the analyses are blended instead of
+/// the transforms, since the PF weights apply to the members only: the hybrid / SDL LETKF
+/// analysis is computed first, unchanged (pass 1); then at every grid point the PF analysis of
+/// the members (with its own posterior inflation) is blended into it,
+/// xa = a xa_PF + (1-a) xa_hybrid, mean and members (pass 2). a = 0 gives the hybrid / SDL
+/// LETKF, a = 1 the plain PF (the hybrid covariance and SDL then unused).
 ///
 /// \code{.yaml}
 /// local ensemble DA:
@@ -83,10 +91,40 @@ class LocalParticleFilter : public DeterministicLETKF<MODEL, OBS> {
                 << " steps" << std::endl;
   }
 
+  /// Whole update: the plain path (PF transform per grid point, see below), or the blend of the
+  /// hybrid / SDL analysis with the PF analysis
+  void measurementUpdate(const IncrementSet_ & bkg_pert, IncrementSet_ & ana_pert) override {
+    if (!this->augmentedConfigured()) {
+      Base_::measurementUpdate(bkg_pert, ana_pert);
+      return;
+    }
+    if (this->useNergerRegulation()) {
+      throw eckit::NotImplemented("lpf with a hybrid covariance or scale-dependent localization: "
+                                  "Nerger regulation", Here());
+    }
+    if (alpha_ < 1.0) {
+      // pass 1: the hybrid / SDL analysis (the local updates below defer to the LETKF's)
+      blending_ = true;
+      Base_::measurementUpdate(bkg_pert, ana_pert);
+      blending_ = false;
+      if (alpha_ == 0.0) return;   // the hybrid / SDL LETKF
+    } else {
+      Log::warning() << "lpf: hybrid alpha 1, the hybrid covariance / scale-dependent "
+                     << "localization is not used" << std::endl;
+      this->checkObsSpaceFinite();
+      this->prepareUpdate();
+    }
+    blendParticleFilter(bkg_pert, ana_pert);
+  }
+
   void measurementUpdate(const Eigen::VectorXd & dy, const ObsErrors_ & R,
                          const Departures_ & locvector, const IncrementSet_ & bkg_pert,
                          const GeometryIterator_ & i, IncrementSet_ & ana_pert) override {
-    requirePlainEnsemble();
+    if (blending_) {
+      Base_::measurementUpdate(dy, R, locvector, bkg_pert, i, ana_pert);
+      return;
+    }
+    ASSERT(!this->hybridActive());
     const Eigen::MatrixXf Yb = (this->Yb_)->packEigen(locvector);
     lpfWeights(dy, Yb, R);
     this->applyWeights(bkg_pert, ana_pert, i);
@@ -94,17 +132,69 @@ class LocalParticleFilter : public DeterministicLETKF<MODEL, OBS> {
 
   void sparseLocalUpdate(const LocalObservations & lo, const IncrementSet_ & bkg_pert,
                          const GeometryIterator_ & i, IncrementSet_ & ana_pert) override {
-    requirePlainEnsemble();
+    if (blending_) {
+      Base_::sparseLocalUpdate(lo, bkg_pert, i, ana_pert);
+      return;
+    }
+    ASSERT(!this->hybridActive());
     const Eigen::MatrixXf Yb = (this->Yb_)->packEigen(lo.idx);
     lpfWeights(lo.dy, Yb, LocalDiagonalR(lo.invVar));
     this->applyWeights(bkg_pert, ana_pert, i);
   }
 
  private:
-  void requirePlainEnsemble() const {
-    if (this->hybridActive()) {
-      throw eckit::BadValue("lpf: hybrid covariance and scale-dependent localization are not "
-                            "supported");
+  /// Pass 2: at every grid point the PF analysis of the members (local observations of
+  /// "obs localizations", the same selection), posterior inflation, blended into ana_pert
+  /// (which holds the hybrid / SDL analysis; not read with alpha 1)
+  void blendParticleFilter(const IncrementSet_ & bkg_pert, IncrementSet_ & ana_pert) {
+    util::Timer timer(classname(), "blendParticleFilter");
+    this->prepareLocalObservations();
+    std::vector<std::vector<size_t>> idx;
+    std::vector<std::vector<double>> rho;
+    std::vector<size_t> keep;
+    for (GeometryIterator_ i = this->geometry_.begin(); i != this->geometry_.end(); ++i) {
+      this->localObservations(i, this->obsloc(), nullptr, idx, rho);
+      for (size_t jj = 0; jj < idx.size(); ++jj) {   // factor 0 (dense form): not local
+        size_t k = 0;
+        for (size_t n = 0; n < idx[jj].size(); ++n) {
+          if (rho[jj][n] > 0.0) {
+            idx[jj][k] = idx[jj][n];
+            rho[jj][k++] = rho[jj][n];
+          }
+        }
+        idx[jj].resize(k);
+        rho[jj].resize(k);
+      }
+      LocalObservations lo = this->gatherLocal(idx, rho);
+      this->selectLocal(lo, keep, false);
+      Eigen::VectorXd waPF;
+      Eigen::MatrixXd WaPF;
+      if (lo.size() > 0) {
+        const Eigen::MatrixXf Yb = (this->Yb_)->packEigen(lo.idx);
+        const lpf::Result res = lpf::weights(lo.dy, Yb.cast<double>(), lo.invVar, target_,
+                                             maxSteps_, rotations_, waPF, WaPF);
+        ++npoints_;
+        nsteps_ += res.steps;
+        if (res.minNeff < minNeff_) minNeff_ = res.minNeff;
+      }
+      for (size_t itime = 0; itime < bkg_pert.time_size(); ++itime) {
+        Eigen::MatrixXd Xb;
+        bkg_pert.packEigen(Xb, i, itime);
+        Eigen::MatrixXd Xa = Xb;   // no local observations: the background
+        if (lo.size() > 0) {
+          const Eigen::VectorXd xa = oops::ETKF_updateEnsembleMean(Xb, waPF);
+          Xa = oops::LETKF_updateEnsemblePerturbation(Xb, WaPF);
+          oops::ETKF_posteriorInflation(Xb, Xa, this->inflopt_);
+          oops::ETKF_updateAnalysis(Xa, xa);
+        }
+        if (alpha_ < 1.0) {
+          Eigen::MatrixXd Xh;
+          ana_pert.packEigen(Xh, i, itime);
+          ASSERT(Xh.rows() == Xa.rows() && Xh.cols() == Xa.cols());
+          Xa = alpha_ * Xa + (1.0 - alpha_) * Xh;
+        }
+        ana_pert.setEigen(Xa, i, itime);
+      }
     }
   }
 
@@ -135,6 +225,7 @@ class LocalParticleFilter : public DeterministicLETKF<MODEL, OBS> {
   double target_;
   int maxSteps_;
   std::vector<Eigen::MatrixXd> rotations_;   ///< between tempering steps (same everywhere)
+  bool blending_ = false;                    ///< pass 1 of the blend: LETKF local updates
   size_t npoints_ = 0;
   size_t nsteps_ = 0;
   double minNeff_ = 1.0;

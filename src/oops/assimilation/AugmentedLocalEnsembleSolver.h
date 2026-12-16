@@ -193,6 +193,8 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
  protected:
   /// The augmented (hybrid) local update is to be used instead of the plain one
   bool hybridActive() const {return hybridActive_;}
+  /// Hybrid covariance or scale-dependent localization configured (whatever the iteration)
+  bool augmentedConfigured() const {return hybrid_ || sdl_;}
   /// Hybrid local update at grid point \p i (same arguments as the local measurementUpdate)
   void hybridLocalUpdate(const Eigen::VectorXd &, const ObsErrors_ &, const Departures_ &,
                          const IncrementSet_ &, const GeometryIterator_ &, IncrementSet_ &);
