@@ -15,6 +15,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -33,9 +34,28 @@
 
 #include "oops/util/abor1_cpp.h"
 #include "oops/util/Logger.h"
+#include "oops/util/missingValues.h"
 #include "oops/util/Timer.h"
 
 namespace oops {
+
+namespace detail {
+/// OBS::ObsSpace has distribution()->patchObs (e.g. ioda): with overlapping distributions
+/// (Halo, InefficientDistribution) an observation is on several tasks, and the sequential
+/// solvers must assimilate it once, on the task that owns it (its patch)
+template <typename T, typename = void>
+struct HasPatchObs : std::false_type {};
+template <typename T>
+struct HasPatchObs<T, std::void_t<decltype(std::declval<const T &>().distribution()->patchObs(
+    std::declval<std::vector<bool> &>()))>> : std::true_type {};
+template <typename T>
+bool patchObs(const T & os, std::vector<bool> & patch, std::true_type) {
+  os.distribution()->patchObs(patch);
+  return true;
+}
+template <typename T>
+bool patchObs(const T &, std::vector<bool> &, std::false_type) {return false;}
+}  // namespace detail
 
 
 /// This implements the parallel algorithm for sequential ensemble DA as
@@ -228,6 +248,40 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   mask.mask(this->omb_);
   mask.mask(*this->invVarR_);
   for (size_t jm = 0; jm < this->Yb_->size(); ++jm) mask.mask(this->Yb_->getData(jm));
+  // only the observations this task owns (patch): a distribution with halos (Halo,
+  // InefficientDistribution) has an observation on several tasks, which would assimilate it
+  // several times
+  {
+    size_t nhalo = 0;
+    const double missing = util::missingValue<double>();
+    for (size_t jj = 0; jj < mask.size(); ++jj) {
+      const typename OBS::ObsSpace & os = this->obspaces_[jj].obsspace();
+      size_t nlocs = 0;
+      for (ObservationIterator_ it = this->obspaces_[jj].begin();
+           it != this->obspaces_[jj].end(); ++it) ++nlocs;
+      std::vector<bool> patch(nlocs, true);
+      if (!detail::patchObs(os, patch,
+                            detail::HasPatchObs<typename OBS::ObsSpace>{})) continue;
+      std::vector<double> vals;
+      mask[jj].serialize(vals);
+      if (nlocs == 0 || vals.size() % nlocs != 0) continue;
+      const size_t nv = vals.size() / nlocs;
+      for (size_t jl = 0; jl < nlocs; ++jl) {
+        if (patch[jl]) continue;
+        for (size_t jv = 0; jv < nv; ++jv) {
+          if (vals[jl * nv + jv] != missing) ++nhalo;
+          vals[jl * nv + jv] = missing;
+        }
+      }
+      size_t index = 0;
+      mask[jj].deserialize(vals, index);
+    }
+    comm.allReduceInPlace(nhalo, eckit::mpi::sum());
+    if (nhalo > 0) {
+      Log::info() << "Sequential ensemble DA: " << nhalo << " halo copies of observations "
+                  << "skipped (each observation is assimilated once, by its owner)" << std::endl;
+    }
+  }
   Eigen::VectorXd omb = this->omb_.packEigen(mask);
   Eigen::VectorXd yo = yodep.packEigen(mask);
   Eigen::MatrixXf yb = (this->Yb_)->packEigen(mask);

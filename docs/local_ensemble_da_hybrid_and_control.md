@@ -527,3 +527,15 @@ Speed-up 2 (2026-12-16):
   the localization. Exact if the cutoff is >= the largest distance with a nonzero localization
   (e.g. the GC99 lengthscale): checked on 200000 random points and 300 queries incl. near a pole
   (none missed). The MPAS-JEDI sequential ctests use it (5e6 m).
+
+### Sequential solvers: each observation once, by its owner (2026-12-16)
+
+With an overlapping distribution (Halo, as in the MPAS-JEDI enkf tests and cycling;
+InefficientDistribution) an observation is on every task whose halo contains it, and the
+sequential solvers assimilated it once per task holding it (ioda's ObsVector serialization has
+no notion of patch). Now the observations outside the task's patch
+(`distribution()->patchObs`, detected by SFINAE on OBS::ObsSpace; models without it are
+unchanged) are masked out before packing, so each observation is assimilated once; the log
+gives the number of halo copies skipped. Results of the sequential solvers with Halo
+distributions change (MPAS-JEDI eakf/qceff references must be regenerated); single task and
+RoundRobin are unchanged.
