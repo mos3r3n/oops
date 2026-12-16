@@ -17,6 +17,7 @@
 #include "eckit/config/Configuration.h"
 #include "oops/base/Geometry.h"
 #include "oops/base/ObsErrors.h"
+#include "oops/base/Observations.h"
 #include "oops/base/Observers.h"
 #include "oops/base/ObsSpaces.h"
 #include "oops/base/StateSet.h"
@@ -80,14 +81,24 @@ class SequentialEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   /// the flavor of sequential DA being used.
   ///
   /// \param yb_k Observation ensemble perturbations priors
+  /// \param yo_k Observation value of the k-th observation; the prior members are
+  ///             yo_k - omb_k + (yb_k - mean(yb_k)), for filters that need full values
   /// \param omb_k Observation minus background mean (innovation) for the k-th observation
   /// \param oberr_variance_k Observation error variance for the k-th observation
+  /// \param obsspace_k Index of the obs space of the k-th observation
+  /// \param obsvar_k Index of the simulated variable (within its obs space)
   /// \param delta_y_k Output observation ensemble increment for the k-th observation
   ///                  to be updated in-place by the derived class implementation
-virtual void obsEnsembleUpdate(const Eigen::VectorXf & yb_k,
-                               const double omb_k,
-                               const double oberr_variance_k,
-                               Eigen::VectorXf & delta_y_k) = 0;
+  virtual void obsEnsembleUpdate(const Eigen::VectorXf & yb_k,
+                                 const double yo_k,
+                                 const double omb_k,
+                                 const double oberr_variance_k,
+                                 const size_t obsspace_k,
+                                 const size_t obsvar_k,
+                                 Eigen::VectorXf & delta_y_k) = 0;
+
+  /// Called once after the loop over all observations (statistics of derived classes)
+  virtual void finalizeUpdate() {}
 };
 
 // -----------------------------------------------------------------------------
@@ -119,6 +130,14 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   mask.ones();
   this->applyAssimilatedMask(mask);
   Eigen::VectorXd omb = this->omb_.packEigen(mask);
+  Eigen::VectorXd yo;
+  {
+    const Observations<OBS> yobs(this->obspaces_, "ObsValue");
+    Observations<OBS> yzero(yobs);
+    yzero.zero();
+    const Departures_ yodep = yobs - yzero;
+    yo = yodep.packEigen(mask);
+  }
   Eigen::MatrixXf yb = (this->Yb_)->packEigen(mask);
   Eigen::VectorXd invVarR = this->invVarR_->packEigen(mask);
   std::vector<double> maskVec;  // 1.0 where valid, some other crazy number where masked out
@@ -139,7 +158,11 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   // more than one variable, so i'm just throwing all that annoyance together
   // here instead.
   std::vector<eckit::geometry::Point3> locations;
+  std::vector<size_t> obsSpaceOf;   // obs space index of each packed observation
+  std::vector<size_t> obsVarOf;     // simulated variable index (within its obs space)
   locations.reserve(omb.size());
+  obsSpaceOf.reserve(omb.size());
+  obsVarOf.reserve(omb.size());
   std::vector<double>::iterator maskVecItr = maskVec.begin();
   for (size_t obSpaceIdx = 0; obSpaceIdx < this->obspaces_.size(); obSpaceIdx++) {
     const ObsSpace_ & obspace = this->obspaces_[obSpaceIdx];
@@ -147,12 +170,15 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     const size_t nObspaceVars = std::max(static_cast<size_t>(1),
                                          obspace.obsvariables().size());
     for (ObservationIterator_ iter = obspace.begin(); iter != obspace.end(); ++iter) {
-      if (*maskVecItr == 1.0) {
-        for (size_t jj = 0; jj < nObspaceVars; jj++) {
+      // the serialized mask is (location, variable) ordered, one entry per variable
+      for (size_t jj = 0; jj < nObspaceVars; jj++) {
+        if (*maskVecItr == 1.0) {
           locations.push_back(*iter);
+          obsSpaceOf.push_back(obSpaceIdx);
+          obsVarOf.push_back(jj);
         }
+        ++maskVecItr;
       }
-      ++maskVecItr;
     }
   }
   ASSERT(static_cast<Eigen::Index>(locations.size()) == omb.size());
@@ -179,6 +205,20 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     comm.allGatherv(obOwnerRank_local.begin(), obOwnerRank_local.end(), obOwnerRank.begin(),
                     peRecvCount.data(), peDispls.data());
   }
+
+  // grid points of this PE and their locations, computed once (dereferencing a geometry
+  // iterator can be expensive, e.g. a call to Fortran)
+  std::vector<GeometryIterator_> gridIters;
+  std::vector<eckit::geometry::Point3> gridPoints;
+  for (GeometryIterator_ geomItr = this->geometry_.begin();
+       geomItr != this->geometry_.end(); ++geomItr) {
+    gridIters.push_back(geomItr);
+    gridPoints.push_back(*geomItr);
+  }
+
+  // one broadcast per observation: prior perturbations, increments and location
+  const Eigen::Index nmem = yb.rows();
+  std::vector<double> bcast(2 * nmem + 3);
 
   // iterate globally over each observation sequentially
   Eigen::Index nextLocalObIdx = 0;  // next ob on THIS PE to assimilate when it's our turn
@@ -209,15 +249,26 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
       y_location = locations[nextLocalObIdx];
 
       // calculate the observation ensemble increments (if PE owns this ob)
-      this->obsEnsembleUpdate(yb_k, omb_k, oberr_k, delta_y_k);
+      this->obsEnsembleUpdate(yb_k, yo(nextLocalObIdx), omb_k, oberr_k,
+                              obsSpaceOf[nextLocalObIdx], obsVarOf[nextLocalObIdx], delta_y_k);
+
+      for (Eigen::Index im = 0; im < nmem; ++im) {
+        bcast[im] = yb_k(im);
+        bcast[nmem + im] = delta_y_k(im);
+      }
+      for (size_t jc = 0; jc < 3; ++jc) bcast[2 * nmem + jc] = y_location[jc];
     }
 
     // broadcast the packed data to all PEs
-    // TODO(Travis) check if any communication time can be saved by packing this
-    // all into a single vector first
-    comm.broadcast(yb_k.data(), yb_k.size(), obSourcePE);
-    comm.broadcast(delta_y_k.data(), delta_y_k.size(), obSourcePE);
-    comm.broadcast(y_location.data(), 3, obSourcePE);
+    comm.broadcast(bcast.data(), bcast.size(), obSourcePE);
+    if (!obOwnedByThisPE) {
+      for (Eigen::Index im = 0; im < nmem; ++im) {
+        yb_k(im) = bcast[im];
+        delta_y_k(im) = bcast[nmem + im];
+      }
+      y_location = eckit::geometry::Point3(bcast[2 * nmem], bcast[2 * nmem + 1],
+                                           bcast[2 * nmem + 2]);
+    }
 
     // compute deviations for observation ensemble, and squared norm, for use later.
     // Explicit recentering is required: yb_k is not guaranteed to have zero mean at
@@ -257,11 +308,11 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
       }
 
       // state ensemble update
-      for (GeometryIterator_ geomItr = this->geometry_.begin();
-          geomItr != this->geometry_.end(); ++geomItr)  {
+      for (size_t ig = 0; ig < gridIters.size(); ++ig)  {
+        const GeometryIterator_ & geomItr = gridIters[ig];
         // calculate localization between this grid point and the observation
         // location, and skip update if localization <= 0.0
-        double localization = this->obsloc().computeLocalization(*geomItr, y_location);
+        double localization = this->obsloc().computeLocalization(gridPoints[ig], y_location);
         if (localization <= 0.0) continue;
 
         // for each time
@@ -287,6 +338,7 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
       ++nextLocalObIdx;
     }
   }
+  this->finalizeUpdate();
 }
 
 // -----------------------------------------------------------------------------

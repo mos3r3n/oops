@@ -1,0 +1,199 @@
+/*
+ * (C) Copyright 2026-2026 UCAR.
+ *
+ * This software is licensed under the terms of the Apache Licence Version 2.0
+ * which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+ */
+
+#ifndef OOPS_ASSIMILATION_QCEFFSOLVER_H_
+#define OOPS_ASSIMILATION_QCEFFSOLVER_H_
+
+#include <array>
+#include <string>
+#include <vector>
+
+#include "eckit/config/LocalConfiguration.h"
+#include "eckit/exception/Exceptions.h"
+
+#include "oops/assimilation/EAKFSolver.h"
+#include "oops/assimilation/QuantileConservingUpdate.h"
+#include "oops/assimilation/SequentialEnsembleSolver.h"
+#include "oops/util/Logger.h"
+
+namespace oops {
+
+/// Quantile-conserving ensemble filter (Anderson 2022, 2023, 2024) in the sequential
+/// two-step framework: the observation prior ensemble of each observation is updated by
+/// a quantile-conserving filter (normal, gamma or lognormal prior, optionally with a point
+/// mass at a lower bound, and a normal likelihood); the increments are then regressed onto
+/// the remaining observation priors and the state, as in the EAKF (SequentialEnsembleSolver).
+/// With all priors normal the update is the EAKF.
+///
+/// \code{.yaml}
+/// local ensemble DA:
+///   solver: QCEFF
+///   qceff:
+///     default: {prior: normal}          # optional, normal by default
+///     obs spaces:                       # by obs space name (obs space.name)
+///     - name: Radar reflectivity
+///       prior: gamma                    # normal | gamma | lognormal
+///       lower bound: -10.0              # default 0
+///       point mass at bound: true       # default false
+///       bound tolerance: 1.0e-6         # members <= bound + tolerance are at the bound
+///     quadrature points: 2000           # default 2000
+/// \endcode
+template<typename MODEL, typename OBS>
+class QCEFFSolver : public SequentialEnsembleSolver<MODEL, OBS> {
+  typedef Geometry<MODEL>   Geometry_;
+  typedef ObsSpaces<OBS>    ObsSpaces_;
+  typedef StateSet<MODEL>   StateSet_;
+
+ public:
+  static const std::string classname() {return "oops::QCEFFSolver";}
+
+  QCEFFSolver(ObsSpaces_ & obspaces, const Geometry_ & geometry,
+              const eckit::Configuration & config, size_t nens,
+              const StateSet_ & xbmean, const Variables & incvars);
+
+  virtual ~QCEFFSolver() = default;
+
+ protected:
+  void obsEnsembleUpdate(const Eigen::VectorXf & yb_k,
+                         const double yo_k,
+                         const double omb_k,
+                         const double oberr_variance_k,
+                         const size_t obsspace_k,
+                         const size_t obsvar_k,
+                         Eigen::VectorXf & delta_y_k) override;
+
+  void finalizeUpdate() override;
+
+ private:
+  static qceff::Distribution readDistribution(const eckit::Configuration & conf);
+
+  std::vector<qceff::Distribution> dist_;   ///< per obs space
+  size_t nquad_;
+  std::vector<double> yb_, ya_;              ///< work arrays (full values)
+  /// per obs space and status: number of observations
+  std::vector<std::array<size_t, static_cast<size_t>(qceff::Status::NStatus)>> counts_;
+};
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+QCEFFSolver<MODEL, OBS>::QCEFFSolver(ObsSpaces_ & obspaces, const Geometry_ & geometry,
+                                     const eckit::Configuration & config, size_t nens,
+                                     const StateSet_ & xbmean, const Variables & incvars)
+  : SequentialEnsembleSolver<MODEL, OBS>(obspaces, geometry, config, nens, xbmean, incvars),
+    nquad_(2000)
+{
+  const eckit::LocalConfiguration qconf = config.has("local ensemble DA.qceff") ?
+      eckit::LocalConfiguration(config, "local ensemble DA.qceff") :
+      eckit::LocalConfiguration();
+  nquad_ = qconf.getUnsigned("quadrature points", 2000);
+  if (nquad_ < 100) throw eckit::BadValue("qceff: 'quadrature points' must be >= 100");
+
+  const qceff::Distribution defaultDist = qconf.has("default") ?
+      readDistribution(eckit::LocalConfiguration(qconf, "default")) : qceff::Distribution();
+  dist_.assign(obspaces.size(), defaultDist);
+  std::vector<bool> found(obspaces.size(), false);
+  std::vector<eckit::LocalConfiguration> spaceConfs;
+  if (qconf.has("obs spaces")) spaceConfs = qconf.getSubConfigurations("obs spaces");
+  for (const eckit::LocalConfiguration & sconf : spaceConfs) {
+    const std::string name = sconf.getString("name");
+    bool matched = false;
+    for (size_t jj = 0; jj < obspaces.size(); ++jj) {
+      if (obspaces[jj].obsname() == name) {
+        dist_[jj] = readDistribution(sconf);
+        found[jj] = true;
+        matched = true;
+      }
+    }
+    if (!matched) throw eckit::BadValue("qceff: no obs space named '" + name + "'");
+  }
+  counts_.resize(obspaces.size());
+  for (auto & c : counts_) c.fill(0);
+
+  Log::info() << "QCEFF priors:" << std::endl;
+  for (size_t jj = 0; jj < obspaces.size(); ++jj) {
+    const qceff::Distribution & d = dist_[jj];
+    const std::string prior = d.prior == qceff::Prior::Normal ? "normal (EAKF)" :
+                              d.prior == qceff::Prior::Gamma ? "gamma" : "lognormal";
+    Log::info() << "  " << obspaces[jj].obsname() << ": " << prior;
+    if (d.prior != qceff::Prior::Normal) {
+      Log::info() << ", lower bound " << d.bound
+                  << (d.pointMass ? ", point mass at the bound" : "");
+    }
+    Log::info() << (found[jj] ? "" : " (default)") << std::endl;
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+qceff::Distribution QCEFFSolver<MODEL, OBS>::readDistribution(const eckit::Configuration & c) {
+  qceff::Distribution d;
+  d.prior = qceff::priorFromString(c.getString("prior", "normal"));
+  d.bound = c.getDouble("lower bound", 0.0);
+  d.pointMass = c.getBool("point mass at bound", false);
+  d.boundTolerance = c.getDouble("bound tolerance", 1.0e-6);
+  if (d.pointMass && d.prior == qceff::Prior::Normal) {
+    throw eckit::BadValue("qceff: 'point mass at bound' needs a gamma or lognormal prior");
+  }
+  return d;
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void QCEFFSolver<MODEL, OBS>::obsEnsembleUpdate(const Eigen::VectorXf & yb_k,
+                                                const double yo_k,
+                                                const double omb_k,
+                                                const double oberr_variance_k,
+                                                const size_t obsspace_k,
+                                                const size_t /*obsvar_k*/,
+                                                Eigen::VectorXf & delta_y_k) {
+  // normal prior: the EAKF, with the same arithmetic as EAKFSolver
+  if (dist_[obsspace_k].prior == qceff::Prior::Normal) {
+    EAKFSolver<MODEL, OBS>::eakfIncrement(yb_k, omb_k, oberr_variance_k, delta_y_k);
+    ++counts_[obsspace_k][static_cast<size_t>(qceff::Status::Updated)];
+    return;
+  }
+
+  // full prior members: mean H(x) (yo - omb) plus the perturbations about their mean
+  const Eigen::Index n = yb_k.size();
+  const double pertMean = yb_k.cast<double>().mean();
+  const double ybar = yo_k - omb_k;
+  yb_.resize(n);
+  for (Eigen::Index i = 0; i < n; ++i) yb_[i] = ybar + (yb_k(i) - pertMean);
+
+  const qceff::Status st = qceff::update(yb_, yo_k, oberr_variance_k, dist_[obsspace_k],
+                                         ya_, nquad_);
+  ++counts_[obsspace_k][static_cast<size_t>(st)];
+  for (Eigen::Index i = 0; i < n; ++i) delta_y_k(i) = ya_[i] - yb_[i];
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void QCEFFSolver<MODEL, OBS>::finalizeUpdate() {
+  const eckit::mpi::Comm & comm = this->geometry_.getComm();
+  Log::info() << "QCEFF observation updates (all tasks):" << std::endl;
+  for (size_t jj = 0; jj < counts_.size(); ++jj) {
+    for (size_t is = 0; is < counts_[jj].size(); ++is) {
+      size_t total = counts_[jj][is];
+      comm.allReduceInPlace(total, eckit::mpi::sum());
+      if (total > 0) {
+        Log::info() << "  " << this->obspaces_[jj].obsname() << ": " << total << " "
+                    << qceff::statusName(static_cast<qceff::Status>(is)) << std::endl;
+      }
+    }
+    counts_[jj].fill(0);
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+}  // namespace oops
+
+#endif  // OOPS_ASSIMILATION_QCEFFSOLVER_H_

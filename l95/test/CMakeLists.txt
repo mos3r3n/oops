@@ -129,6 +129,8 @@ list( APPEND l95_test_input
   testinput/obsvector.yaml
   testinput/pseudomodel.yaml
   testinput/pseudomodel_state4d.yaml
+  testinput/qceff_gamma.yaml
+  testinput/qceff_normal.yaml
   testinput/sequential_enkf.yaml
   testinput/simplifiedl95_DRGMRESR.yaml
   testinput/simplifiedl95_DRIPCG.yaml
@@ -953,6 +955,18 @@ ecbuild_add_test( TARGET oops_l95_getkf_offline_hofx_one_member
 ecbuild_add_test( TARGET test_l95_sequential_enkf
                   COMMAND l95_letkf.x
                   ARGS testinput/sequential_enkf.yaml
+                  TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
+
+# QCEFF with normal priors is the EAKF: same reference as the sequential EnKF test
+ecbuild_add_test( TARGET test_l95_qceff_normal
+                  COMMAND l95_letkf.x
+                  ARGS testinput/qceff_normal.yaml
+                  TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
+
+# QCEFF with a gamma prior (run only)
+ecbuild_add_test( TARGET test_l95_qceff_gamma
+                  COMMAND l95_letkf.x
+                  ARGS testinput/qceff_gamma.yaml
                   TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
 
 #####################################################################

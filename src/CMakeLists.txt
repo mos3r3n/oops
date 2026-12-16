@@ -76,6 +76,7 @@ list(
   oops/assimilation/LETKFSolver.h
   oops/assimilation/LETKFSolverPert.h
   oops/assimilation/LocalEnsembleSolver.h
+  oops/assimilation/LocalObservations.h
   oops/assimilation/Minimizer.h
   oops/assimilation/MinimizerUtils.cc
   oops/assimilation/MinimizerUtils.h
@@ -88,7 +89,9 @@ list(
   oops/assimilation/PLanczosMinimizer.h
   oops/assimilation/PMatrix.h
   oops/assimilation/PrimalMinimizer.h
+  oops/assimilation/QCEFFSolver.h
   oops/assimilation/QNewtonLMP.h
+  oops/assimilation/QuantileConservingUpdate.h
   oops/assimilation/RinvHMatrix.h
   oops/assimilation/RinvMatrix.h
   oops/assimilation/rotmat.h

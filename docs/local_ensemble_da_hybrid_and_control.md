@@ -333,3 +333,58 @@ local ensemble DA:
 * Applied in the plain and hybrid local updates of the deterministic LETKF/GETKF, the scale
   bands and the separate static localization (also to the ensemble-only member update there).
   The log reports the mean number of local observations before and after the selection.
+
+## Quantile-conserving ensemble filter, QCEFF (2026-12-16)
+
+`solver: QCEFF` is a sequential two-step filter built on `SequentialEnsembleSolver`
+(Anderson and Collins 2007), like `solver: EAKF`. Only the first step changes: the prior
+ensemble of each observation is updated by a quantile-conserving filter (Anderson 2022,
+Part I; Part III for a point mass at a bound). The increments are then regressed linearly
+onto the remaining observation priors and the state, as in the EAKF (the probit-space
+regression of Part II is not implemented).
+
+```yaml
+local ensemble DA:
+  solver: QCEFF
+  qceff:
+    default: {prior: normal}          # optional
+    obs spaces:                       # by obs space name
+    - name: Radar reflectivity
+      prior: gamma                    # normal | gamma | lognormal
+      lower bound: -10.0              # default 0
+      point mass at bound: true       # default false
+      bound tolerance: 1.0e-6         # default 1e-6
+    quadrature points: 2000           # default 2000
+```
+
+- Prior members are the full values mean H(x) + perturbation, mean H(x) = yo - omb (updated
+  as the observations are assimilated). The likelihood is normal, N(yo, sigma_o^2).
+- `normal`: the EAKF, with the same arithmetic as `EAKFSolver` (the L95 test
+  `test_l95_qceff_normal` uses the sequential EnKF reference).
+- `gamma` (method of moments) and `lognormal` are fitted to y - bound. The prior and posterior
+  CDFs are integrated in u = ln(y - bound) on nodes uniform in u, plus nodes uniform in y
+  within 8 sigma_o of the observation; each member keeps its prior quantile. Checked against
+  an independent scipy reference (adaptive quadrature and root finding): differences below
+  3e-4 of the prior spread.
+- `point mass at bound`: p0 = fraction of members at the bound (<= bound + tolerance). The
+  posterior point mass is p0 L(bound) against (1 - p0) times the continuous evidence. Members at
+  the bound take quantiles p0 (r + 0.5)/n0 in member order; members whose quantile is below
+  the posterior point mass end at the bound. Continuous members all equal (or a single one)
+  beside the point mass: exponential prior with their mean.
+- Not updated: no prior spread; all members at the bound (an ensemble cannot create the
+  quantity). Normal fallback: a member below the bound without `point mass at bound` (the linear
+  regression of earlier observations can push members of later ones below the bound), or a
+  degenerate fit. The counts per obs space and case are printed after the update.
+- The obs space and variable index of each observation are now passed to
+  `obsEnsembleUpdate`, together with yo.
+
+Changes to `SequentialEnsembleSolver` for all sequential solvers:
+- the observation mask is walked per (location, variable), as the serialized ObsVector is
+  ordered; it was walked per location, wrong for obs spaces with more than one variable;
+- grid points and their locations are computed once, not for every observation;
+- one broadcast per observation (perturbations, increments and location) instead of three.
+
+Remaining limitations: the observation order depends on the number of tasks (TODO in the
+code); hybrid, scale-dependent localization, the control member update path and sparse
+localization are not available with the sequential solvers; the state update needs every
+member's H(x), so the reflectivity H should be the nonlinear one.

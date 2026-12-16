@@ -15,6 +15,7 @@
 #include "oops/assimilation/LocalEnsembleSolver.h"
 
 #include "oops/assimilation/EAKFSolver.h"
+#include "oops/assimilation/QCEFFSolver.h"
 
 namespace oops {
 
@@ -32,6 +33,8 @@ template <typename MODEL, typename OBS> void instantiateLocalEnsembleSolverFacto
   // "instantiateEnsembleSolverFactory()" instead
   static LocalEnsembleSolverMaker<MODEL, OBS, EAKFSolver<MODEL, OBS> >
     makerSequentialEnsembleSolver_("EAKF");
+  static LocalEnsembleSolverMaker<MODEL, OBS, QCEFFSolver<MODEL, OBS> >
+    makerQCEFF_("QCEFF");
 }
 
 }  // namespace oops

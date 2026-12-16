@@ -33,10 +33,17 @@ class EAKFSolver : public SequentialEnsembleSolver<MODEL, OBS> {
 
   virtual ~EAKFSolver() = default;
 
+  /// EAKF increments of the observation prior ensemble \p yb_k for one observation
+  static void eakfIncrement(const Eigen::VectorXf & yb_k, const double omb_k,
+                            const double oberr_variance_k, Eigen::VectorXf & delta_y_k);
+
  protected:
   void obsEnsembleUpdate(const Eigen::VectorXf & yb_k,
+                         const double yo_k,
                          const double omb_k,
                          const double oberr_variance_k,
+                         const size_t obsspace_k,
+                         const size_t obsvar_k,
                          Eigen::VectorXf & delta_y_k) override;
 };
 
@@ -44,9 +51,21 @@ class EAKFSolver : public SequentialEnsembleSolver<MODEL, OBS> {
 
 template <typename MODEL, typename OBS>
 void EAKFSolver<MODEL, OBS>::obsEnsembleUpdate(const Eigen::VectorXf & yb_k,
+                                               const double /*yo_k*/,
                                                const double omb_k,
                                                const double oberr_variance_k,
+                                               const size_t /*obsspace_k*/,
+                                               const size_t /*obsvar_k*/,
                                                Eigen::VectorXf & delta_y_k) {
+  eakfIncrement(yb_k, omb_k, oberr_variance_k, delta_y_k);
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void EAKFSolver<MODEL, OBS>::eakfIncrement(const Eigen::VectorXf & yb_k, const double omb_k,
+                                           const double oberr_variance_k,
+                                           Eigen::VectorXf & delta_y_k) {
   // Implement a basic EAKF algorithm for updating the observation ensemble
 
   const Eigen::Index N = yb_k.size();
