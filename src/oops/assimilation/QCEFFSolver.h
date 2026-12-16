@@ -41,6 +41,8 @@ namespace oops {
 ///     - name: Radar reflectivity
 ///       lower bound: -10.0              # physical bound; members there form a point mass
 ///       likelihood: ensemble            # ensemble (DART, default) | exact
+///     - name: Aircraft
+///       prior: kde                      # kernel density estimate (DART), smooth prior
 ///     - name: Radiosonde
 ///       prior: normal                   # rank histogram | normal | gamma | lognormal
 ///     - name: Precipitation
@@ -74,6 +76,10 @@ class QCEFFSolver : public SequentialEnsembleSolver<MODEL, OBS> {
                          Eigen::VectorXf & delta_y_k) override;
 
   void finalizeUpdate() override;
+
+  bool obsTransformKde(const size_t jspace) const override {
+    return dist_[jspace].prior == qceff::Prior::Kde;
+  }
 
   bool obsLowerBound(const size_t jspace, double & bound, double & tol) const override {
     if (!dist_[jspace].hasBound) return false;
@@ -134,7 +140,7 @@ QCEFFSolver<MODEL, OBS>::QCEFFSolver(ObsSpaces_ & obspaces, const Geometry_ & ge
     const std::string prior = d.prior == qceff::Prior::Normal ? "normal (EAKF)" :
                               d.prior == qceff::Prior::Gamma ? "gamma" :
                               d.prior == qceff::Prior::Lognormal ? "lognormal" :
-                              "rank histogram";
+                              d.prior == qceff::Prior::Kde ? "kde" : "rank histogram";
     Log::info() << "  " << obspaces[jj].obsname() << ": " << prior;
     if (d.hasBound) {
       Log::info() << ", lower bound " << d.bound
@@ -153,7 +159,12 @@ qceff::Distribution QCEFFSolver<MODEL, OBS>::readDistribution(const eckit::Confi
   // members <= bound + tolerance are at the bound; 0 (exact equality) as in DART, since
   // the units vary (e.g. mixing ratios of 1e-8 kg/kg are not at the bound)
   d.boundTolerance = c.getDouble("bound tolerance", 0.0);
-  if (d.prior == qceff::Prior::RankHistogram) {
+  if (d.prior == qceff::Prior::Kde) {
+    // kernel density estimate (DART kde_distribution_mod): only the physical bound is given
+    d.hasBound = c.has("lower bound");
+    d.bound = c.getDouble("lower bound", 0.0);
+    d.pointMass = true;
+  } else if (d.prior == qceff::Prior::RankHistogram) {
     // shape from the ensemble; only the physical bound (if any) is given. Members at the
     // bound always form a point mass.
     d.hasBound = c.has("lower bound");

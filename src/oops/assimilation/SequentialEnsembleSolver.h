@@ -78,6 +78,9 @@ bool patchObs(const T &, std::vector<bool> &, std::false_type) {return false;}
 ///                                      # grid columns and observations are then searched in
 ///                                      # a latitude band, for geometries with (lon, lat) in
 ///                                      # degrees. Default: all are scanned
+///     state transform: rank histogram  # probit transform of the state: rank histogram
+///                                      # (default) or kde (DART kde_distribution_mod;
+///                                      # observations: as their QCEFF prior)
 ///     state bounds:                    # lower bounds of state variables (probit regression)
 ///     - variables: [qrain, qsnow, qgraupel]
 ///       lower bound: 0.0
@@ -160,6 +163,10 @@ class SequentialEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   virtual bool obsLowerBound(const size_t /*jspace*/, double & /*bound*/,
                              double & /*tolerance*/) const {return false;}
 
+  /// Probit transform of the observations of obs space \p jspace: KDE (true) or rank
+  /// histogram (false)
+  virtual bool obsTransformKde(const size_t /*jspace*/) const {return false;}
+
  private:
   struct StateBound {
     std::vector<std::string> variables;
@@ -181,6 +188,7 @@ class SequentialEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
 
   bool orderByLocation_;
   bool probit_;
+  bool stateKde_;   ///< probit transform of the state: KDE (true) or rank histogram
   double cutoff_;   ///< horizontal cutoff [m] for the spatial pruning (<= 0: none)
   std::vector<StateBound> stateBounds_;
 };
@@ -195,7 +203,7 @@ SequentialEnsembleSolver<MODEL, OBS>::SequentialEnsembleSolver(ObsSpaces_ & obsp
                                                      const StateSet_ & xbmean,
                                                      const Variables & incvars)
       : LocalEnsembleSolver<MODEL, OBS>(obspaces, geometry, config, nens, xbmean, incvars),
-        orderByLocation_(false), probit_(false), cutoff_(0.0)
+        orderByLocation_(false), probit_(false), stateKde_(false), cutoff_(0.0)
 {
   const eckit::LocalConfiguration seq = config.has("local ensemble DA.sequential") ?
       eckit::LocalConfiguration(config, "local ensemble DA.sequential") :
@@ -208,6 +216,12 @@ SequentialEnsembleSolver<MODEL, OBS>::SequentialEnsembleSolver(ObsSpaces_ & obsp
   }
   probit_ = seq.getBool("probit regression", false);
   cutoff_ = seq.getDouble("horizontal cutoff", 0.0);
+  const std::string stateTransform = seq.getString("state transform", "rank histogram");
+  if (stateTransform == "kde") {
+    stateKde_ = true;
+  } else if (stateTransform != "rank histogram") {
+    throw eckit::BadValue("sequential: 'state transform' must be 'rank histogram' or 'kde'");
+  }
   if (seq.has("state bounds")) {
     for (const eckit::LocalConfiguration & bc : seq.getSubConfigurations("state bounds")) {
       stateBounds_.push_back({bc.getStringVector("variables"), bc.getDouble("lower bound"),
@@ -508,8 +522,8 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   // probit transforms: observations (local) and state (grid point, time, value).
   // Observation priors become full probit values (or full physical values where there is
   // no spread); the state holds probit values (or full physical values) until the end.
-  std::vector<qceff::RankHistogramTransform> obsT;
-  std::vector<std::vector<std::vector<qceff::RankHistogramTransform>>> stateT;
+  std::vector<qceff::ProbitTransform> obsT;
+  std::vector<std::vector<std::vector<qceff::ProbitTransform>>> stateT;
   std::unique_ptr<IncrementSet_> meanInc;
   if (probit_) {
     util::Timer timer(classname(), "probitTransforms");
@@ -522,7 +536,8 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
       for (Eigen::Index i = 0; i < nmem; ++i) full[i] = ybar + (yb(i, j) - pmean);
       double bound = 0.0, tol = 0.0;
       const bool hasBound = this->obsLowerBound(obsSpaceOf[j], bound, tol);
-      if (obsT[j].fit(full.data(), full.size(), hasBound, bound, tol)) {
+      if (obsT[j].fit(this->obsTransformKde(obsSpaceOf[j]), full.data(), full.size(), hasBound,
+                      bound, tol)) {
         obsT[j].priorProbit(full.data(), full.size(), z.data());
         ++nactive;
       } else {
@@ -561,8 +576,8 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
         stateT[ig][itime].resize(X.rows());
         for (Eigen::Index iv = 0; iv < X.rows(); ++iv) {
           for (Eigen::Index i = 0; i < nmem; ++i) full[i] = X(iv, i) + M(iv, 0);
-          qceff::RankHistogramTransform & T = stateT[ig][itime][iv];
-          if (T.fit(full.data(), full.size(), hasBound[iv], bound[iv], tol[iv])) {
+          qceff::ProbitTransform & T = stateT[ig][itime][iv];
+          if (T.fit(stateKde_, full.data(), full.size(), hasBound[iv], bound[iv], tol[iv])) {
             T.priorProbit(full.data(), full.size(), z.data());
             ++nstateActive;
           } else {
@@ -620,7 +635,7 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
                                 obsSpaceOf[jown], obsVarOf[jown], delta_y_k);
       } else {
         // physical prior members, increments in physical space, then in probit space
-        const qceff::RankHistogramTransform & T = obsT[jown];
+        const qceff::ProbitTransform & T = obsT[jown];
         for (Eigen::Index i = 0; i < nmem; ++i) {
           phys[i] = T.active() ? T.value(yb_k(i)) : yb_k(i);
         }
@@ -753,7 +768,7 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
           Eigen::MatrixXd M;
           meanInc->packEigen(M, gridIters[ig], itime);
           for (Eigen::Index iv = 0; iv < Z.rows(); ++iv) {
-            const qceff::RankHistogramTransform & T = stateT[ig][itime][iv];
+            const qceff::ProbitTransform & T = stateT[ig][itime][iv];
             for (Eigen::Index i = 0; i < nmem; ++i) {
               const double x = T.active() ? T.value(Z(iv, i)) : Z(iv, i);
               Z(iv, i) = x - M(iv, 0);

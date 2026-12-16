@@ -539,3 +539,25 @@ unchanged) are masked out before packing, so each observation is assimilated onc
 gives the number of halo copies skipped. Results of the sequential solvers with Halo
 distributions change (MPAS-JEDI eakf/qceff references must be regenerated); single task and
 RoundRobin are unchanged.
+
+### KDE prior and probit transform (2026-12-16)
+
+`prior: kde` (QCEFF) and `sequential: state transform: kde` port DART's
+`kde_distribution_mod.f90` (Grooms and Riedel 2024): Epanechnikov kernels with adaptive
+bandwidths (pilot density from the distance to the floor(sqrt(n))-th nearest neighbour,
+h0 = 2 sd n^(-1/5)), boundary correction near a lower bound (the bound is dropped when it is out
+of reach of the kernels), the posterior as the KDE times the likelihood (truncated normal when
+bounded) integrated by 5-point Gauss-Legendre quadrature between kernel edges, members at the
+bound as a point mass. Observations with `prior: kde` also use the KDE probit transform.
+
+- Differences from DART: the quantiles of the members at the bound are offset by 0.5/n
+  (DART: a random offset in [0, 1/n)); the inverse CDF is solved to machine precision (DART:
+  1e-8); a zero nearest-neighbour distance in the bandwidths is replaced by 1e-3 of the largest
+  distance (DART divides by zero).
+- Checked against DART's Fortran (with the offset fixed at 0.5/n) on 10 cases (normal, skewed,
+  bimodal, bounded far and near, point mass with rain and zero observations, a -10 dBZ floor,
+  5 members, an observation 8 sd away): posterior members to 5e-12 of the spread, the transform's
+  CDF at 200 values to 4e-16, its inverse at 200 quantiles to 2e-10.
+- In a toy sequential two-step filter (200 points, 400 observations) with 5 members the KDE
+  keeps more spread than the rank histogram (0.095 against 0.076; EAKF 0.123) and has a smaller
+  error (0.152 against 0.193; EAKF 0.157); with 30 members the three are alike.
