@@ -10,6 +10,7 @@
 
 #include <Eigen/Dense>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 #include "eckit/exception/Exceptions.h"
@@ -44,6 +45,14 @@ template<typename OBS> class DeparturesEnsemble {
   Eigen::MatrixXf packEigen(const std::vector<std::vector<size_t>> & indices) const;
   /// no NaN or Inf in the values held on this task (missing values are finite)
   bool allFinite() const {return ensemblePerturbs_.allFinite();}
+  /// The values (members x serial observations of all obs spaces, obs space by obs space,
+  /// each in its serialize order) and the position of obs space \p jj in them
+  const Eigen::MatrixXf & data() const {return ensemblePerturbs_;}
+  Eigen::MatrixXf & data() {return ensemblePerturbs_;}
+  size_t serialOffset(const size_t jj) const {
+    ASSERT(jj < serialSizes_.size());
+    return std::accumulate(serialSizes_.begin(), serialSizes_.begin() + jj, size_t(0));
+  }
 
   /// getData: get data of imem-th member in ensemblePerturbs_ and store in a Departures
   /// setData: set data of imem-th member in ensemblePerturbs_ from a Departures

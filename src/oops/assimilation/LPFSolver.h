@@ -75,6 +75,10 @@ class LocalParticleFilter : public DeterministicLETKF<MODEL, OBS> {
     if (!this->lpfOptions()) {   // no "lpf" section: the defaults
       this->setupLpf(eckit::LocalConfiguration(), this->doCrossValidation);
     }
+    if (this->lpfOptions()->twoStage) {
+      throw eckit::BadValue("lpf.two-stage is for the LETKF and GETKF solvers (solver: "
+                            "Deterministic LETKF or Deterministic GETKF)", Here());
+    }
   }
 
   /// Blend of the analyses unless the transforms can be mixed
