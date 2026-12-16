@@ -43,6 +43,15 @@ class ObsLocalizations : public util::Printable,
                            Observations_ & obsvectors) const;
   double computeLocalization(const eckit::geometry::Point3 & point1,
                              const eckit::geometry::Point3 & point2) const;
+  /// Vertical coordinate of ObsVector element \p jelement of obs space \p jj (the first
+  /// localization of the obs space that has one); false if none has
+  bool verticalCoordinate(const size_t jj, const size_t jelement, double & vcoord) const {
+    for (size_t oli = 0; oli < local_[jj].size(); ++oli) {
+      if (local_[jj][oli] && local_[jj][oli]->verticalCoordinate(jelement, vcoord)) return true;
+    }
+    return false;
+  }
+
   /// Localization between two points with the localizations of obs space \p jj only
   double computeLocalization(const eckit::geometry::Point3 & point1,
                              const eckit::geometry::Point3 & point2, const size_t jj) const {

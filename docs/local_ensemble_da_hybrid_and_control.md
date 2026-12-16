@@ -490,3 +490,22 @@ all obs spaces: with n obs spaces of the same Gaspari-Cohn localization the weig
 (rho^4 in the MPAS-JEDI lgetkf observations), a much shorter effective lengthscale. Now the
 localization of the obs space of the observation being assimilated is used (new overload with
 the obs space index, which is broadcast with the observation). Single obs space (L95): no change.
+
+### Sequential solvers: vertical localization, e.g. radiances per channel (2026-12-16)
+
+`ObsVertLocalization` now works with the sequential solvers (EAKF, QCEFF):
+- UFO: `ObsLocalizationBase::verticalCoordinate(element, v)` gives the vertical coordinate of
+  an ObsVector element (location * nvars + variable); `ObsVertLocalization` returns its raw
+  coordinate, per channel with `channel dependent vertical coordinate: true` (e.g.
+  DerivedMetaData/heightAtPeakOfWeightingFunction from ObsFunction/HeightFromPressure), and
+  implements `computeLocalization(Point3, Point3)` from the third coordinates (log
+  transformation applied there; NaN = no vertical coordinate -> 1; missing -> 0).
+- oops: `ObsLocalization::verticalCoordinate` (SFINAE: models without it have none),
+  `ObsLocalizations::verticalCoordinate(obs space, element, v)`. The sequential solver puts each
+  observation's vertical coordinate in the third coordinate of its location (NaN if its obs space
+  has no vertical localization), so the observation-to-observation and observation-to-grid
+  localizations include it; the grid point's third coordinate is the model's (MPAS 3D iterator:
+  height). Needs a 3D geometry iterator (MPAS `iterator dimension: 3`); the log says how many
+  observations have a vertical coordinate.
+- Observation-to-observation: the localization of the observation being assimilated; with an
+  observation of an obs space without vertical localization, only the horizontal part applies.

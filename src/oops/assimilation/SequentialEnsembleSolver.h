@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -264,11 +265,21 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
       ABORT("SequentialEnsembleSolver: departures size is not a multiple of the locations");
     }
     const size_t nObspaceVars = maskSize[obSpaceIdx] / nlocs;
-    for (ObservationIterator_ iter = obspace.begin(); iter != obspace.end(); ++iter) {
+    size_t jloc = 0;
+    for (ObservationIterator_ iter = obspace.begin(); iter != obspace.end(); ++iter, ++jloc) {
       // the serialized mask is (location, variable) ordered, one entry per variable
       for (size_t jj = 0; jj < nObspaceVars; jj++) {
         if (*maskVecItr == 1.0) {
-          locations.push_back(*iter);
+          // third coordinate: the vertical coordinate of the observation (element) if its
+          // localization has one (vertical localization, e.g. per channel for radiances),
+          // else NaN (no vertical localization of this observation)
+          const eckit::geometry::Point3 loc = *iter;
+          double vcoord = std::numeric_limits<double>::quiet_NaN();
+          if (!this->obsloc().verticalCoordinate(obSpaceIdx, jloc * nObspaceVars + jj,
+                                                 vcoord)) {
+            vcoord = std::numeric_limits<double>::quiet_NaN();
+          }
+          locations.emplace_back(loc[0], loc[1], vcoord);
           obsSpaceOf.push_back(obSpaceIdx);
           obsVarOf.push_back(jj);
         }
@@ -277,6 +288,16 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     }
   }
   ASSERT(static_cast<Eigen::Index>(locations.size()) == omb.size());
+  {
+    size_t nvert = 0;
+    for (const auto & loc : locations) if (!std::isnan(loc[2])) ++nvert;
+    comm.allReduceInPlace(nvert, eckit::mpi::sum());
+    if (nvert > 0) {
+      Log::info() << "Sequential ensemble DA: " << nvert << " observations with a vertical "
+                  << "coordinate (vertical localization; needs a 3D geometry iterator, e.g. "
+                  << "MPAS 'iterator dimension: 3')" << std::endl;
+    }
+  }
 
   // global order of the observations: (owner task, local index)
   const int nobs_local = omb.size();
@@ -306,7 +327,11 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
       for (int j = 0; j < nobs_local; ++j) {
         keysLocal[nkey * j] = obsSpaceOf[j];
         keysLocal[nkey * j + 1] = obsVarOf[j];
-        for (size_t jc = 0; jc < 3; ++jc) keysLocal[nkey * j + 2 + jc] = locations[j][jc];
+        for (size_t jc = 0; jc < 3; ++jc) {
+          // no NaN in the keys (strict weak ordering): NaN vertical coordinate -> lowest
+          const double v = locations[j][jc];
+          keysLocal[nkey * j + 2 + jc] = std::isnan(v) ? -std::numeric_limits<double>::max() : v;
+        }
         keysLocal[nkey * j + 5] = yo(j);
       }
       std::vector<int> keyCounts(comm.size()), keyDispls(comm.size());

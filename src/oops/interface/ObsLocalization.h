@@ -34,6 +34,14 @@ struct HasSparseObsLocalization<T, IT, std::void_t<decltype(
         std::declval<const IT &>(), std::declval<std::vector<size_t> &>(),
         std::declval<std::vector<double> &>(), true, std::declval<size_t &>()))>>
   : std::true_type {};
+
+/// MODEL::ObsLocalization has verticalCoordinate (e.g. UFO)
+template <typename T, typename = void>
+struct HasObsVerticalCoordinate : std::false_type {};
+template <typename T>
+struct HasObsVerticalCoordinate<T, std::void_t<decltype(
+    std::declval<const T &>().verticalCoordinate(size_t(0), std::declval<double &>()))>>
+  : std::true_type {};
 }  // namespace detail
 
 template<typename MODEL, typename OBS>
@@ -64,7 +72,18 @@ class ObsLocalization : public util::Printable,
                                                    typename MODEL::GeometryIterator>{});
   }
 
+  /// Vertical coordinate of ObsVector element \p jelement for the sequential solvers (third
+  /// coordinate of the observation's location); false if the localization has none
+  bool verticalCoordinate(const size_t jelement, double & vcoord) const {
+    return vertical(jelement, vcoord, detail::HasObsVerticalCoordinate<ObsLocalization_>{});
+  }
+
  private:
+  bool vertical(const size_t jelement, double & vcoord, std::true_type) const {
+    return obsloc_->verticalCoordinate(jelement, vcoord);
+  }
+  bool vertical(const size_t, double &, std::false_type) const {return false;}
+
   bool sparse(const Iterator_ & giter, std::vector<size_t> & index, std::vector<double> & value,
               bool select, size_t & size, std::true_type) const {
     return obsloc_->computeLocalizationSparse(giter.geometryiter(), index, value, select, size);
