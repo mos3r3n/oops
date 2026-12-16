@@ -453,3 +453,31 @@ local ensemble DA:
   ensemble.
 - `observation order: location` sorts the observations by obs space, variable, location and
   value on every task, so the result no longer depends on the number of tasks.
+
+### Rank histogram aligned with DART (2026-12-16)
+
+The rank histogram prior and the probit transform now follow DART
+(`bnrh_distribution_mod.f90`, `obs_increment_bounded_norm_rhf`, `probit_transform_mod.f90`,
+DART f27b792, Nov 2026): bounded normal rank histogram (BNRH).
+
+- n + 1 regions of probability 1/(n + 1) over all members (members at the bound included);
+  tail standard deviation of all members; members equal to each other share one quantile
+  (middle of their regions), members at the bound share n0/(2(n + 1)), so they always move
+  together (before: distinct quantiles by member order, which made the result depend on
+  the member order).
+- Bounded lower tail: the normal truncated at the bound with an amplitude, uniform when the
+  bound is within 1% of a region's probability from the smallest member (before: uniform).
+- `likelihood: ensemble` (default) is DART's update: likelihood at the members only,
+  truncated normal for a bounded quantity, regions weighted by the mean likelihood at their
+  members, tails by the likelihood at the outermost member. `likelihood: exact` keeps the
+  analytic product with the normal likelihood (better for an observation far outside the
+  ensemble: DART's tails keep their prior shape, so the members barely move).
+- `bound tolerance` defaults to 0 (DART: exact equality; 1e-6 would have put mixing ratios
+  below 1e-6 kg/kg at the bound).
+- Checked against DART's Fortran (compiled with a stub `utilities_mod`) on 10 cases (normal,
+  skewed, bimodal, bounded, bounded close to a member, point mass with rain and with a zero
+  observation, a -10 dBZ floor, ties, an observation 30 sd away): posterior members, member
+  quantiles and the inverse CDF agree to 1e-14 of the prior spread, the CDF at 430 values per
+  case to 1e-16. `likelihood: exact` agrees with a quadrature of the BNRH density times the
+  normal likelihood to 3e-6 of the spread.
+- Gamma and lognormal priors are not DART's (DART's gamma filter uses a gamma likelihood).

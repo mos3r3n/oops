@@ -40,12 +40,13 @@ namespace oops {
 ///     obs spaces:                       # by obs space name (obs space.name)
 ///     - name: Radar reflectivity
 ///       lower bound: -10.0              # physical bound; members there form a point mass
+///       likelihood: ensemble            # ensemble (DART, default) | exact
 ///     - name: Radiosonde
 ///       prior: normal                   # rank histogram | normal | gamma | lognormal
 ///     - name: Precipitation
 ///       prior: gamma                    # parametric: lower bound default 0,
 ///       point mass at bound: true       #   point mass at bound default false
-///       bound tolerance: 1.0e-6         # members <= bound + tolerance are at the bound
+///     # bound tolerance: members <= bound + tolerance are at the bound (default 0)
 ///     quadrature points: 2000           # default 2000
 /// \endcode
 template<typename MODEL, typename OBS>
@@ -149,13 +150,20 @@ template <typename MODEL, typename OBS>
 qceff::Distribution QCEFFSolver<MODEL, OBS>::readDistribution(const eckit::Configuration & c) {
   qceff::Distribution d;
   d.prior = qceff::priorFromString(c.getString("prior", "rank histogram"));
-  d.boundTolerance = c.getDouble("bound tolerance", 1.0e-6);
+  // members <= bound + tolerance are at the bound; 0 (exact equality) as in DART, since
+  // the units vary (e.g. mixing ratios of 1e-8 kg/kg are not at the bound)
+  d.boundTolerance = c.getDouble("bound tolerance", 0.0);
   if (d.prior == qceff::Prior::RankHistogram) {
     // shape from the ensemble; only the physical bound (if any) is given. Members at the
     // bound always form a point mass.
     d.hasBound = c.has("lower bound");
     d.bound = c.getDouble("lower bound", 0.0);
     d.pointMass = true;
+    const std::string like = c.getString("likelihood", "ensemble");
+    if (like != "ensemble" && like != "exact") {
+      throw eckit::BadValue("qceff: 'likelihood' must be 'ensemble' (DART) or 'exact'");
+    }
+    d.exactLikelihood = like == "exact";
   } else if (d.prior == qceff::Prior::Normal) {
     if (c.has("lower bound") || c.getBool("point mass at bound", false)) {
       throw eckit::BadValue("qceff: a normal prior has no bound");

@@ -54,16 +54,16 @@ namespace oops {
 ///     state bounds:                    # lower bounds of state variables (probit regression)
 ///     - variables: [qrain, qsnow, qgraupel]
 ///       lower bound: 0.0
-///       bound tolerance: 1.0e-12       # default 1e-12
+///       bound tolerance: 0.0           # default 0 (exact equality, as DART)
 /// \endcode
 ///
 /// With probit regression, every observation prior ensemble and every state value (each
-/// grid point, level and variable) is mapped to z = Phi^-1(F(x)), F the rank-histogram CDF of
-/// its prior ensemble (with a point mass at the lower bound, if one is given). The increments
-/// of each observation are computed in physical space (obsEnsembleUpdate), mapped to probit
-/// space with the prior transform of that observation, and regressed linearly in probit space
-/// onto the other observations and the state, which are mapped back at the end. Values with
-/// no prior spread are not transformed.
+/// grid point, level and variable) is mapped to z = Phi^-1(F(x)), F the bounded normal
+/// rank histogram (BNRH) CDF of its prior ensemble as in DART (with a lower bound, if any).
+/// The increments of each observation are computed in physical space (obsEnsembleUpdate),
+/// mapped to probit space with the prior transform of that observation, and regressed
+/// linearly in probit space onto the other observations and the state, which are mapped back
+/// at the end. Values with no prior spread are not transformed.
 ///
 /// TODO(Travis) We are using LocalEnsembleSolver as base class for SequentialEnsembleSolver
 /// mainly to  use the hofx code. Instead, LocalEnsembleSolver should have common
@@ -182,7 +182,7 @@ SequentialEnsembleSolver<MODEL, OBS>::SequentialEnsembleSolver(ObsSpaces_ & obsp
   if (seq.has("state bounds")) {
     for (const eckit::LocalConfiguration & bc : seq.getSubConfigurations("state bounds")) {
       stateBounds_.push_back({bc.getStringVector("variables"), bc.getDouble("lower bound"),
-                              bc.getDouble("bound tolerance", 1.0e-12)});
+                              bc.getDouble("bound tolerance", 0.0)});
     }
   }
   if (!stateBounds_.empty() && !probit_) {
