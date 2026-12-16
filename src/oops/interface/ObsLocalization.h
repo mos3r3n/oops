@@ -139,12 +139,8 @@ template<typename MODEL, typename OBS>
 double ObsLocalization<MODEL, OBS>::computeLocalization(
       const eckit::geometry::Point3 & point1,
       const eckit::geometry::Point3 & point2) const {
-  Log::trace() << "ObsLocalization<OBS>::computeLocalization start" << std::endl;
-  util::Timer timer(name_, "computeLocalization");
-  double val = obsloc_->computeLocalization(point1, point2);
-  Log::trace() << "ObsLocalization<OBS>::computeLocalization done" <<
-  std::endl;
-  return val;
+  // called per pair of points (sequential solvers, LPF per level): no timer or trace here
+  return obsloc_->computeLocalization(point1, point2);
 }
 
 // -----------------------------------------------------------------------------

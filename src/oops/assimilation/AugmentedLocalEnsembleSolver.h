@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -26,10 +27,12 @@
 
 #include "eckit/config/LocalConfiguration.h"
 #include "eckit/exception/Exceptions.h"
+#include "eckit/geometry/Point3.h"
 #include "eckit/mpi/Comm.h"
 #include "oops/assimilation/ETKFLinearAlgebra.h"
 #include "oops/assimilation/LocalEnsembleSolver.h"
 #include "oops/assimilation/LocalObservations.h"
+#include "oops/assimilation/LPFWeights.h"
 #include "oops/base/Departures.h"
 #include "oops/base/DeparturesEnsemble.h"
 #include "oops/base/Geometry.h"
@@ -195,6 +198,14 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   bool hybridActive() const {return hybridActive_;}
   /// Hybrid covariance or scale-dependent localization configured (whatever the iteration)
   bool augmentedConfigured() const {return hybrid_ || sdl_;}
+
+  /// Local particle filter options ("local ensemble DA.lpf"), nullptr if not configured
+  const lpf::Options * lpfOptions() const {return lpf_.get();}
+  /// Reads the local particle filter options (\p lpfConf: "local ensemble DA.lpf")
+  void setupLpf(const eckit::Configuration & lpfConf, bool crossValidation);
+  /// The analysis is the blend of this solver's analysis with the PF analysis of the members
+  /// (lpfBlendUpdate); the LPF solver mixes the transforms itself without hybrid / SDL
+  virtual bool lpfBlend() const {return lpf_ != nullptr;}
   /// Hybrid local update at grid point \p i (same arguments as the local measurementUpdate)
   void hybridLocalUpdate(const Eigen::VectorXd &, const ObsErrors_ &, const Departures_ &,
                          const IncrementSet_ &, const GeometryIterator_ &, IncrementSet_ &);
@@ -220,6 +231,26 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   // ---- hybrid (static ensemble) options and data ----
   bool hybrid_ = false;                       ///< "local ensemble DA.hybrid" present
   bool hybridActive_ = false;                 ///< augmented ensemble in use (prior update)
+
+  // ---- local particle filter blend ("local ensemble DA.lpf") ----
+  std::unique_ptr<lpf::Options> lpf_;
+  std::unique_ptr<ObsLocalizations_> lpfVertLoc_;  ///< "lpf vertical localizations" of observers
+  std::vector<bool> lpfVertUsed_;                  ///< obs space has lpf vertical localizations
+  size_t lpfPoints_ = 0;      ///< local PF analyses (grid points or levels) on this task
+  size_t lpfSteps_ = 0;       ///< their tempering steps
+  double lpfMinNeff_ = 1.0;   ///< smallest Neff/N of a step
+  /// The solver's update (hybrid / SDL / plain), without the PF blend
+  void ensembleUpdate(const IncrementSet_ &, IncrementSet_ &);
+  /// Pass 2 of the blend: the PF analysis of the members at every grid point (per model level
+  /// with "lpf.vertical localization"), ana = a ana_PF + (1-a) ana
+  void lpfBlendUpdate(const IncrementSet_ &, IncrementSet_ &);
+  /// PF transform (mean weights wa, perturbation transform Wa) for the local observations lo
+  /// with the localized inverse variances lo.invVar (all > 0)
+  void lpfTransform(const LocalObservations & lo, Eigen::VectorXd & wa, Eigen::MatrixXd & Wa);
+  /// Analysis (mean increment added to the members) of Xb with a PF transform, posterior
+  /// inflation applied
+  Eigen::MatrixXd lpfApply(const Eigen::MatrixXd & Xb, const Eigen::VectorXd & wa,
+                           const Eigen::MatrixXd & Wa) const;
   eckit::LocalConfiguration hybConf_;         ///< "local ensemble DA.hybrid"
   bool modulateStatic_ = false;               ///< apply vertical modulation to static members
   std::unique_ptr<VerticalLocEV_> vertlocStatic_;  ///< own vertical localization (optional)
@@ -413,6 +444,9 @@ AugmentedLocalEnsembleSolver<MODEL, OBS>::AugmentedLocalEnsembleSolver(
 
   setupHybrid(localEnsConfig, fortranETKF, crossValidation);
   setupScaleBands(localEnsConfig, fortranETKF, crossValidation);
+  if (localEnsConfig.has("lpf")) {
+    setupLpf(eckit::LocalConfiguration(localEnsConfig, "lpf"), crossValidation);
+  }
   Log::trace() << "AugmentedLocalEnsembleSolver<MODEL, OBS>::create done" << std::endl;
 }
 
@@ -1763,6 +1797,31 @@ LocalObservations AugmentedLocalEnsembleSolver<MODEL, OBS>::localGroups(
 template <typename MODEL, typename OBS>
 void AugmentedLocalEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_ & bkg_pert,
                                                                  IncrementSet_ & ana_pert) {
+  if (!this->lpfBlend()) {
+    ensembleUpdate(bkg_pert, ana_pert);
+    return;
+  }
+  if (this->useNergerRegulation()) {
+    throw eckit::NotImplemented("lpf blend with Nerger regulation", Here());
+  }
+  if (lpf_->alpha < 1.0) {
+    ensembleUpdate(bkg_pert, ana_pert);   // pass 1: this solver's analysis
+    if (lpf_->alpha == 0.0) return;
+  } else {
+    Log::warning() << "lpf: hybrid alpha 1, the analysis is the particle filter's only (hybrid "
+                   << "covariance, scale-dependent localization, GETKF modulation unused)"
+                   << std::endl;
+    this->checkObsSpaceFinite();
+    this->prepareUpdate();
+  }
+  lpfBlendUpdate(bkg_pert, ana_pert);      // pass 2
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void AugmentedLocalEnsembleSolver<MODEL, OBS>::ensembleUpdate(const IncrementSet_ & bkg_pert,
+                                                              IncrementSet_ & ana_pert) {
   // plain or hybrid with one localization: the common loop of LocalEnsembleSolver, which calls
   // the derived solver's local update (hybridActive / hybridLocalUpdate)
   if (!sdl_ && !(hybrid_ && !staticLocMethod_.empty())) {
@@ -1968,6 +2027,257 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::sdlUpdate(const IncrementSet_ & b
     oops::ETKF_updateAnalysis(Xa, xa);
     ana_pert.setEigen(Xa, i, itime);
   }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void AugmentedLocalEnsembleSolver<MODEL, OBS>::setupLpf(const eckit::Configuration & lpfConf,
+                                                        const bool crossValidation) {
+  if (crossValidation) throw eckit::BadValue("lpf: cross validation is not supported", Here());
+  lpf_ = std::make_unique<lpf::Options>(lpfConf, static_cast<Eigen::Index>(nens_));
+  Log::info() << "Local particle filter (LNETF transform, adaptive tempering): hybrid alpha "
+              << lpf_->alpha << ", target Neff/N " << lpf_->target << ", at most "
+              << lpf_->maxSteps << " steps, weights "
+              << (lpf_->perLevel ? "per model level (" + lpf_->modelCoordinate + ")"
+                                 : std::string("per grid point")) << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void AugmentedLocalEnsembleSolver<MODEL, OBS>::lpfTransform(const LocalObservations & lo,
+                                                            Eigen::VectorXd & wa,
+                                                            Eigen::MatrixXd & Wa) {
+  const Eigen::MatrixXf Yb = (this->Yb_)->packEigen(lo.idx);
+  const lpf::Result res = lpf::weights(lo.dy, Yb.cast<double>(), lo.invVar, lpf_->target,
+                                       lpf_->maxSteps, lpf_->rotations, wa, Wa);
+  ++lpfPoints_;
+  lpfSteps_ += res.steps;
+  lpfMinNeff_ = std::min(lpfMinNeff_, res.minNeff);
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+Eigen::MatrixXd AugmentedLocalEnsembleSolver<MODEL, OBS>::lpfApply(const Eigen::MatrixXd & Xb,
+                                                                   const Eigen::VectorXd & wa,
+                                                                   const Eigen::MatrixXd & Wa)
+                                                                   const {
+  const Eigen::VectorXd xa = oops::ETKF_updateEnsembleMean(Xb, wa);
+  Eigen::MatrixXd Xa = oops::LETKF_updateEnsemblePerturbation(Xb, Wa);
+  oops::ETKF_posteriorInflation(Xb, Xa, this->inflopt_);
+  oops::ETKF_updateAnalysis(Xa, xa);
+  return Xa;
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void AugmentedLocalEnsembleSolver<MODEL, OBS>::lpfBlendUpdate(const IncrementSet_ & bkg_pert,
+                                                              IncrementSet_ & ana_pert) {
+  util::Timer timer(classname(), "lpfBlendUpdate");
+  ASSERT(lpf_);
+  const double alpha = lpf_->alpha;
+  const size_t nspaces = this->obspaces_.size();
+  this->prepareLocalObservations();
+  lpfPoints_ = lpfSteps_ = 0;
+  lpfMinNeff_ = 1.0;
+
+  // ---- per model level: model levels and the observations' vertical coordinates ----
+  std::vector<double> zlev;
+  size_t lowest = 0;
+  std::vector<std::vector<double>> vobs(nspaces);
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  if (lpf_->perLevel) {
+    if (!lpfVertLoc_) {
+      // "lpf vertical localizations" of each observer (none: the obs space acts on all levels)
+      std::vector<eckit::LocalConfiguration> obsconfs =
+        this->observersconf_.getSubConfigurations();
+      ASSERT(obsconfs.size() == nspaces);
+      lpfVertUsed_.assign(nspaces, false);
+      for (size_t jj = 0; jj < nspaces; ++jj) {
+        std::vector<eckit::LocalConfiguration> vl;
+        if (obsconfs[jj].has("lpf vertical localizations")) {
+          vl = obsconfs[jj].getSubConfigurations("lpf vertical localizations");
+        }
+        lpfVertUsed_[jj] = !vl.empty();
+        obsconfs[jj].set("obs localizations", vl);
+        Log::info() << "lpf: obs space " << this->obspaces_[jj].obsname()
+                    << (lpfVertUsed_[jj] ? " localized vertically" :
+                        " not localized vertically (acts on all levels)") << std::endl;
+      }
+      if (std::find(lpfVertUsed_.begin(), lpfVertUsed_.end(), true) == lpfVertUsed_.end()) {
+        throw eckit::BadValue("lpf: 'vertical localization' needs 'lpf vertical localizations' "
+                              "in at least one observer", Here());
+      }
+      eckit::LocalConfiguration wrap;
+      wrap.set("observers", obsconfs);
+      lpfVertLoc_ = std::make_unique<ObsLocalizations_>(
+                      eckit::LocalConfiguration(wrap, "observers"), this->obspaces_);
+    }
+    std::string units = (lpf_->modelCoordinate == "height") ? "height" : "logp";
+    zlev = this->geometry_.verticalCoord(units);
+    if (zlev.empty()) throw eckit::BadValue("lpf: the geometry has no vertical levels", Here());
+    if (lpf_->modelCoordinate == "pressure") {
+      for (double & z : zlev) z = std::exp(z);
+    }
+    for (size_t k = 1; k < zlev.size(); ++k) {
+      const bool lower = (lpf_->modelCoordinate == "height") ? zlev[k] < zlev[lowest]
+                                                             : zlev[k] > zlev[lowest];
+      if (lower) lowest = k;
+    }
+    for (size_t jj = 0; jj < nspaces; ++jj) {
+      vobs[jj].assign(this->ombSerial_[jj].size(), nan);
+      if (!lpfVertUsed_[jj]) continue;
+      for (size_t n = 0; n < vobs[jj].size(); ++n) {
+        double v;
+        if (lpfVertLoc_->verticalCoordinate(jj, n, v)) vobs[jj][n] = v;
+      }
+    }
+  }
+  const size_t nlev = zlev.size();
+
+  std::vector<std::vector<size_t>> idx;
+  std::vector<std::vector<double>> rho;
+  std::vector<size_t> keep;
+  std::vector<size_t> rowLevel;           // model level of each row of the local Xb
+  std::vector<std::vector<Eigen::Index>> levelRows;
+  for (GeometryIterator_ i = this->geometry_.begin(); i != this->geometry_.end(); ++i) {
+    // local observations of "obs localizations" (factor 0 of the dense form: not local)
+    this->localObservations(i, this->obsloc(), nullptr, idx, rho);
+    for (size_t jj = 0; jj < idx.size(); ++jj) {
+      size_t k = 0;
+      for (size_t n = 0; n < idx[jj].size(); ++n) {
+        if (rho[jj][n] > 0.0) {
+          idx[jj][k] = idx[jj][n];
+          rho[jj][k++] = rho[jj][n];
+        }
+      }
+      idx[jj].resize(k);
+      rho[jj].resize(k);
+    }
+    LocalObservations lo = this->gatherLocal(idx, rho);
+    this->selectLocal(lo, keep, false);
+
+    if (lpf_->perLevel) {
+      // rows of the column: variable by variable, levels within; a variable with one level
+      // goes with the lowest model level, one with nlev+1 (interfaces) with the level below
+      const LocalIncrement gp = bkg_pert(0, 0).getLocal(i);
+      const std::vector<int> & lens = gp.getVarLens();
+      rowLevel.clear();
+      bool allSingle = true;
+      for (const int L : lens) {
+        const size_t len = static_cast<size_t>(L);
+        if (len != 1) allSingle = false;
+        for (size_t k = 0; k < len; ++k) {
+          if (len == nlev) {
+            rowLevel.push_back(k);
+          } else if (len == 1) {
+            rowLevel.push_back(lowest);
+          } else if (len == nlev + 1) {
+            rowLevel.push_back(std::min(k, nlev - 1));
+          } else {
+            throw eckit::BadValue("lpf: per level weights: a variable has " +
+                                  std::to_string(len) + " levels, the geometry " +
+                                  std::to_string(nlev), Here());
+          }
+        }
+      }
+      if (allSingle && nlev > 1) {
+        throw eckit::BadValue("lpf: 'vertical localization' (weights per model level) needs "
+                              "whole columns (geometry iterator dimension 2); with a 3D "
+                              "iterator use 'obs localizations' with a vertical localization "
+                              "instead", Here());
+      }
+      ASSERT(rowLevel.size() == gp.getVals().size());
+      levelRows.assign(nlev, std::vector<Eigen::Index>());
+      for (size_t r = 0; r < rowLevel.size(); ++r) {
+        levelRows[rowLevel[r]].push_back(static_cast<Eigen::Index>(r));
+      }
+    }
+
+    // PF transforms: one for the grid point, or one per model level (tr[lev]; levels whose
+    // vertical factors equal the previous level's share its transform); none: background
+    const size_t ntr = lpf_->perLevel ? nlev : 1;
+    std::vector<int> tr(ntr, -1);
+    std::vector<Eigen::VectorXd> was;
+    std::vector<Eigen::MatrixXd> Was;
+    if (lo.size() > 0 && !lpf_->perLevel) {
+      was.emplace_back();
+      Was.emplace_back();
+      lpfTransform(lo, was[0], Was[0]);
+      tr[0] = 0;
+    } else if (lo.size() > 0) {
+      Eigen::VectorXd f(lo.size()), fprev;
+      int prev = -1;
+      for (size_t lev = 0; lev < nlev; ++lev) {
+        if (levelRows[lev].empty()) continue;
+        size_t c = 0;
+        for (size_t jj = 0; jj < nspaces; ++jj) {
+          for (const size_t n : lo.idx[jj]) {
+            f[c++] = lpfVertUsed_[jj] ? lpfVertLoc_->computeLocalization(
+                       eckit::geometry::Point3(0.0, 0.0, zlev[lev]),
+                       eckit::geometry::Point3(0.0, 0.0, vobs[jj][n]), jj) : 1.0;
+          }
+        }
+        if (fprev.size() == f.size() && f == fprev) {
+          tr[lev] = prev;
+          continue;
+        }
+        fprev = f;
+        keep.clear();
+        for (size_t k = 0; k < lo.size(); ++k) {
+          if (f[k] > 0.0) keep.push_back(k);
+        }
+        prev = -1;
+        if (!keep.empty()) {
+          LocalObservations lol = lo;
+          lol.invVar = lo.invVar.cwiseProduct(f);
+          lol.subset(keep);
+          was.emplace_back();
+          Was.emplace_back();
+          lpfTransform(lol, was.back(), Was.back());
+          prev = static_cast<int>(was.size()) - 1;
+        }
+        tr[lev] = prev;
+      }
+    }
+
+    for (size_t itime = 0; itime < bkg_pert.time_size(); ++itime) {
+      Eigen::MatrixXd Xb;
+      bkg_pert.packEigen(Xb, i, itime);
+      Eigen::MatrixXd Xa = Xb;   // no local observations: the background
+      if (!lpf_->perLevel) {
+        if (tr[0] >= 0) Xa = lpfApply(Xb, was[tr[0]], Was[tr[0]]);
+      } else {
+        for (size_t lev = 0; lev < nlev; ++lev) {
+          if (tr[lev] < 0) continue;
+          const std::vector<Eigen::Index> & rows = levelRows[lev];
+          Eigen::MatrixXd Xbl(rows.size(), Xb.cols());
+          for (size_t r = 0; r < rows.size(); ++r) Xbl.row(r) = Xb.row(rows[r]);
+          const Eigen::MatrixXd Xal = lpfApply(Xbl, was[tr[lev]], Was[tr[lev]]);
+          for (size_t r = 0; r < rows.size(); ++r) Xa.row(rows[r]) = Xal.row(r);
+        }
+      }
+      if (alpha < 1.0) {
+        Eigen::MatrixXd Xh;
+        ana_pert.packEigen(Xh, i, itime);
+        ASSERT(Xh.rows() == Xa.rows() && Xh.cols() == Xa.cols());
+        Xa = alpha * Xa + (1.0 - alpha) * Xh;
+      }
+      ana_pert.setEigen(Xa, i, itime);
+    }
+  }
+
+  // statistics over the tasks
+  std::vector<size_t> v{lpfPoints_, lpfSteps_};
+  for (size_t & x : v) this->geometry_.getComm().allReduceInPlace(x, eckit::mpi::sum());
+  double mn = lpfMinNeff_;
+  this->geometry_.getComm().allReduceInPlace(mn, eckit::mpi::min());
+  Log::info() << "lpf blend (alpha " << alpha << "): " << v[0] << " local PF analyses, "
+              << (v[0] > 0 ? static_cast<double>(v[1]) / v[0] : 0.0)
+              << " tempering steps on average, smallest Neff/N " << mn << std::endl;
 }
 
 }  // namespace oops

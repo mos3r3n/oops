@@ -12,7 +12,11 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <string>
 #include <vector>
+
+#include "eckit/config/Configuration.h"
+#include "eckit/exception/Exceptions.h"
 
 namespace oops {
 
@@ -142,6 +146,42 @@ inline Result weights(const Eigen::VectorXd & dy, const Eigen::MatrixXd & Yb,
   }
   return res;
 }
+
+
+/// Options of the local particle filter ("local ensemble DA.lpf"), shared by the LPF solver and
+/// the blend with the LETKF / GETKF (hybrid, SDL)
+struct Options {
+  double alpha = 1.0;        ///< "hybrid alpha": weight of the PF (1: pure PF)
+  double target = 0.5;       ///< "target effective size": Neff/N of each tempering step
+  int maxSteps = 5;          ///< "max tempering steps"
+  bool perLevel = false;     ///< "vertical localization" present: PF weights per model level
+  std::string modelCoordinate = "height";   ///< "vertical localization.model coordinate"
+  std::vector<Eigen::MatrixXd> rotations;   ///< between tempering steps (same everywhere)
+
+  Options(const eckit::Configuration & conf, const Eigen::Index nens) {
+    alpha = conf.getDouble("hybrid alpha", 1.0);
+    target = conf.getDouble("target effective size", 0.5);
+    maxSteps = conf.getInt("max tempering steps", 5);
+    if (!(alpha >= 0.0 && alpha <= 1.0)) {
+      throw eckit::BadValue("lpf: 'hybrid alpha' must be in [0, 1]");
+    }
+    if (!(target > 0.0 && target <= 1.0)) {
+      throw eckit::BadValue("lpf: 'target effective size' must be in (0, 1]");
+    }
+    if (maxSteps < 1) throw eckit::BadValue("lpf: 'max tempering steps' must be >= 1");
+    if (nens < 2) throw eckit::BadValue("lpf: at least 2 members are needed");
+    perLevel = conf.has("vertical localization");
+    if (perLevel) {
+      modelCoordinate = conf.getString("vertical localization.model coordinate", "height");
+      if (modelCoordinate != "height" && modelCoordinate != "pressure") {
+        throw eckit::BadValue("lpf: 'vertical localization.model coordinate' must be height "
+                              "or pressure");
+      }
+    }
+    rotations = meanPreservingRotations(nens, std::max(maxSteps - 1, 0),
+                                        conf.getUnsigned("random seed", 20261216));
+  }
+};
 
 }  // namespace lpf
 
