@@ -47,6 +47,8 @@ namespace oops {
 ///     hybrid alpha: 0.5               # weight of the particle filter (1: pure PF)
 ///     target effective size: 0.5      # Neff/N of each tempering step
 ///     max tempering steps: 5
+///     limit last step: true           # keep Neff/N >= target in the last step too (rest of
+///                                     # the likelihood dropped); false: the last step takes all
 ///     random seed: 20261216           # rotations between tempering steps
 ///     vertical localization:          # optional: PF weights per model level (2D iterator)
 ///       model coordinate: height      # height | pressure; each observer's
@@ -114,10 +116,11 @@ class LocalParticleFilter : public DeterministicLETKF<MODEL, OBS> {
     Eigen::VectorXd waPF;
     Eigen::MatrixXd WaPF;
     const lpf::Result res = lpf::weights(dy, Yb.cast<double>(), R.local_invVarR(), o.target,
-                                         o.maxSteps, o.rotations, waPF, WaPF);
+                                         o.maxSteps, o.rotations, waPF, WaPF, o.limitLast);
     ++npoints_;
     nsteps_ += res.steps;
     if (res.minNeff < minNeff_) minNeff_ = res.minNeff;
+    if (res.unassimilated > 0.0) ++nlimited_;
     if (o.alpha < 1.0) {
       this->letkfWeights(dy, Yb, R);   // wa_, Wa_ of the LETKF
       this->wa_ = (o.alpha * waPF + (1.0 - o.alpha) * this->wa_.template cast<double>())
@@ -133,13 +136,15 @@ class LocalParticleFilter : public DeterministicLETKF<MODEL, OBS> {
   size_t npoints_ = 0;
   size_t nsteps_ = 0;
   double minNeff_ = 1.0;
+  size_t nlimited_ = 0;
 
  public:
   ~LocalParticleFilter() {
     if (npoints_ > 0) {
       Log::debug() << "LocalParticleFilter (this task): " << npoints_ << " local analyses, "
                    << static_cast<double>(nsteps_) / npoints_ << " tempering steps on average, "
-                   << "smallest Neff/N " << minNeff_ << std::endl;
+                   << "smallest Neff/N " << minNeff_ << ", " << nlimited_
+                   << " limited by 'max tempering steps'" << std::endl;
     }
   }
 };

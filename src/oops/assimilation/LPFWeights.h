@@ -37,6 +37,9 @@ namespace lpf {
 /// random rotation (\p rotations, Toedter and Ahrens 2015): the deterministic symmetric
 /// square root alone keeps the members' identities, which biases the next step's weights
 /// (two half steps gave half the analysis increment of a single step in a Gaussian test).
+/// With \p limitLast every step keeps Neff/N >= target and what is left of the likelihood
+/// after \p maxSteps is not assimilated (Result::unassimilated); otherwise the last step takes
+/// it all, however degenerate.
 /// Returns the mean weights \p wa (mean increment X wa) and the perturbation transform \p Wa
 /// (perturbations X Wa), in the LETKF's convention.
 /// Mean-preserving random orthogonal matrices (N x N, Omega 1 = 1), Haar distributed on the
@@ -73,13 +76,15 @@ inline std::vector<Eigen::MatrixXd> meanPreservingRotations(const Eigen::Index N
 
 struct Result {
   int steps = 0;
-  double minNeff = 0.0;   ///< smallest effective sample size of the steps (fraction of N)
+  double minNeff = 0.0;       ///< smallest effective sample size of the steps (fraction of N)
+  double unassimilated = 0.0; ///< fraction of the likelihood exponent left (limitLast)
 };
 
 inline Result weights(const Eigen::VectorXd & dy, const Eigen::MatrixXd & Yb,
                       const Eigen::VectorXd & invVar, const double target, const int maxSteps,
                       const std::vector<Eigen::MatrixXd> & rotations,
-                      Eigen::VectorXd & wa, Eigen::MatrixXd & Wa) {
+                      Eigen::VectorXd & wa, Eigen::MatrixXd & Wa,
+                      const bool limitLast = true) {
   const Eigen::Index N = Yb.rows();
   const Eigen::Index p = Yb.cols();
   wa = Eigen::VectorXd::Zero(N);
@@ -106,10 +111,12 @@ inline Result weights(const Eigen::VectorXd & dy, const Eigen::MatrixXd & Yb,
       }
       S(i) = 0.5 * s;
     }
-    // largest beta <= left with Neff/N >= target (the last allowed step takes all that is left)
+    // largest beta <= left with Neff/N >= target; the last allowed step takes all that is left
+    // unless limitLast (then the rest of the likelihood is dropped, as an inflated R: a
+    // degenerate last step would collapse the members, and RTPS would blow up round-off)
     double beta = left;
     double neff = weightsFor(beta, w);
-    if (neff < target && res.steps + 1 < maxSteps) {
+    if (neff < target && (res.steps + 1 < maxSteps || limitLast)) {
       double lo = 0.0, hi = left;
       for (int it = 0; it < 50; ++it) {
         const double mid = 0.5 * (lo + hi);
@@ -144,6 +151,7 @@ inline Result weights(const Eigen::VectorXd & dy, const Eigen::MatrixXd & Yb,
     ++res.steps;
     if (left < 1.0e-12) left = 0.0;
   }
+  res.unassimilated = left;
   return res;
 }
 
@@ -154,6 +162,7 @@ struct Options {
   double alpha = 1.0;        ///< "hybrid alpha": weight of the PF (1: pure PF)
   double target = 0.5;       ///< "target effective size": Neff/N of each tempering step
   int maxSteps = 5;          ///< "max tempering steps"
+  bool limitLast = true;     ///< "limit last step": the last step keeps Neff/N >= target too
   bool perLevel = false;     ///< "vertical localization" present: PF weights per model level
   std::string modelCoordinate = "height";   ///< "vertical localization.model coordinate"
   std::vector<Eigen::MatrixXd> rotations;   ///< between tempering steps (same everywhere)
@@ -162,6 +171,7 @@ struct Options {
     alpha = conf.getDouble("hybrid alpha", 1.0);
     target = conf.getDouble("target effective size", 0.5);
     maxSteps = conf.getInt("max tempering steps", 5);
+    limitLast = conf.getBool("limit last step", true);
     if (!(alpha >= 0.0 && alpha <= 1.0)) {
       throw eckit::BadValue("lpf: 'hybrid alpha' must be in [0, 1]");
     }

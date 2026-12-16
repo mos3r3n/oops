@@ -239,6 +239,8 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   size_t lpfPoints_ = 0;      ///< local PF analyses (grid points or levels) on this task
   size_t lpfSteps_ = 0;       ///< their tempering steps
   double lpfMinNeff_ = 1.0;   ///< smallest Neff/N of a step
+  double lpfLeft_ = 0.0;      ///< sum of the unassimilated likelihood fractions
+  size_t lpfLimited_ = 0;     ///< local PF analyses with a part of the likelihood left
   /// The solver's update (hybrid / SDL / plain), without the PF blend
   void ensembleUpdate(const IncrementSet_ &, IncrementSet_ &);
   /// Pass 2 of the blend: the PF analysis of the members at every grid point (per model level
@@ -2051,9 +2053,12 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::lpfTransform(const LocalObservati
                                                             Eigen::MatrixXd & Wa) {
   const Eigen::MatrixXf Yb = (this->Yb_)->packEigen(lo.idx);
   const lpf::Result res = lpf::weights(lo.dy, Yb.cast<double>(), lo.invVar, lpf_->target,
-                                       lpf_->maxSteps, lpf_->rotations, wa, Wa);
+                                       lpf_->maxSteps, lpf_->rotations, wa, Wa,
+                                       lpf_->limitLast);
   ++lpfPoints_;
   lpfSteps_ += res.steps;
+  lpfLeft_ += res.unassimilated;
+  if (res.unassimilated > 0.0) ++lpfLimited_;
   lpfMinNeff_ = std::min(lpfMinNeff_, res.minNeff);
 }
 
@@ -2081,8 +2086,9 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::lpfBlendUpdate(const IncrementSet
   const double alpha = lpf_->alpha;
   const size_t nspaces = this->obspaces_.size();
   this->prepareLocalObservations();
-  lpfPoints_ = lpfSteps_ = 0;
+  lpfPoints_ = lpfSteps_ = lpfLimited_ = 0;
   lpfMinNeff_ = 1.0;
+  lpfLeft_ = 0.0;
 
   // ---- per model level: model levels and the observations' vertical coordinates ----
   std::vector<double> zlev;
@@ -2271,13 +2277,16 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::lpfBlendUpdate(const IncrementSet
   }
 
   // statistics over the tasks
-  std::vector<size_t> v{lpfPoints_, lpfSteps_};
+  std::vector<size_t> v{lpfPoints_, lpfSteps_, lpfLimited_};
   for (size_t & x : v) this->geometry_.getComm().allReduceInPlace(x, eckit::mpi::sum());
-  double mn = lpfMinNeff_;
+  double mn = lpfMinNeff_, left = lpfLeft_;
   this->geometry_.getComm().allReduceInPlace(mn, eckit::mpi::min());
+  this->geometry_.getComm().allReduceInPlace(left, eckit::mpi::sum());
   Log::info() << "lpf blend (alpha " << alpha << "): " << v[0] << " local PF analyses, "
               << (v[0] > 0 ? static_cast<double>(v[1]) / v[0] : 0.0)
-              << " tempering steps on average, smallest Neff/N " << mn << std::endl;
+              << " tempering steps on average, smallest Neff/N " << mn << "; " << v[2]
+              << " limited by 'max tempering steps' (mean unassimilated likelihood fraction "
+              << (v[0] > 0 ? left / v[0] : 0.0) << ")" << std::endl;
 }
 
 }  // namespace oops
