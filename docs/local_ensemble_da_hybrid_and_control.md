@@ -388,3 +388,33 @@ Remaining limitations: the observation order depends on the number of tasks (TOD
 code); hybrid, scale-dependent localization, the control member update path and sparse
 localization are not available with the sequential solvers; the state update needs every
 member's H(x), so the reflectivity H should be the nonlinear one.
+
+### Rank histogram prior, the default (2026-12-16)
+
+The prior shape is now taken from the ensemble itself by default: `prior: rank histogram`
+(Anderson 2010). Only a physical lower bound may be given:
+
+```yaml
+local ensemble DA:
+  solver: QCEFF
+  qceff:                          # optional: without it every obs space uses the rank histogram
+    obs spaces:
+    - name: Radar reflectivity
+      lower bound: -10.0          # members at the bound form a point mass
+```
+
+- The nc sorted continuous members give nc + 1 intervals of equal prior mass (1 - p0)/(nc + 1).
+  Interior intervals have uniform density; the lower tail is uniform down to the bound if one
+  is given, otherwise normal; the upper tail is normal. Normal tails have the standard
+  deviation of the continuous members and are placed to hold their share.
+- Members at the bound (<= bound + tolerance) form a point mass p0 = n0/n, as for the
+  parametric priors. A single continuous member, or identical ones, beside the bound: tail
+  standard deviation = distance to the bound.
+- Posterior masses and the inverse posterior CDF are analytic (normal likelihood times uniform
+  or normal pieces), computed on the side of the normal CDF that keeps relative accuracy; a
+  member of prior rank k goes to the posterior quantile p0 + (1 - p0) k/(nc + 1).
+- Checked against an independent scipy reference (adaptive quadrature of the piecewise
+  posterior and root finding) for normal, skewed, bimodal, bounded with a point mass and an
+  observation 30 sigma away: differences below 5e-11 of the prior spread. Near-normal ensembles
+  give a mean and variance close to the EAKF.
+- Parametric priors stay available (`normal`, `gamma`, `lognormal`); `normal` is the EAKF.

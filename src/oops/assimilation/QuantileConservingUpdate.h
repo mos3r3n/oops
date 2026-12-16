@@ -35,12 +35,14 @@ namespace qceff {
 /// bound take the prior quantiles p0 (r + 0.5) / n0, r = 0..n0-1 in member order, and stay
 /// at the bound when their quantile is below the posterior point mass.
 
-enum class Prior {Normal, Gamma, Lognormal};
+enum class Prior {Normal, Gamma, Lognormal, RankHistogram};
 
 struct Distribution {
-  Prior prior = Prior::Normal;
-  double bound = 0.0;            ///< lower bound (gamma, lognormal)
-  bool pointMass = false;        ///< point mass at the bound
+  Prior prior = Prior::RankHistogram;
+  bool hasBound = false;         ///< lower bound given (always for gamma, lognormal)
+  double bound = 0.0;            ///< lower bound
+  bool pointMass = false;        ///< point mass at the bound (gamma, lognormal; always for
+                                 ///< the rank histogram when members are at the bound)
   double boundTolerance = 0.0;   ///< members <= bound + tolerance are at the bound
 };
 
@@ -60,8 +62,9 @@ inline Prior priorFromString(const std::string & name) {
   if (name == "normal") return Prior::Normal;
   if (name == "gamma") return Prior::Gamma;
   if (name == "lognormal") return Prior::Lognormal;
+  if (name == "rank histogram" || name == "rhf") return Prior::RankHistogram;
   throw std::runtime_error("qceff: unknown prior '" + name +
-                           "' (normal, gamma or lognormal)");
+                           "' (rank histogram, normal, gamma or lognormal)");
 }
 
 namespace detail {
@@ -115,7 +118,181 @@ inline double inverseCdf(const std::vector<double> & u, const std::vector<double
   return u[j - 1] + t * (u[j] - u[j - 1]);
 }
 
+/// Standard normal CDF and its complement, accurate in the tails
+inline double normCdf(const double z) {return 0.5 * std::erfc(-z / std::sqrt(2.0));}
+inline double normPdf(const double z) {return std::exp(-0.5 * z * z) / std::sqrt(2.0 * M_PI);}
+
+/// Inverse standard normal CDF (Acklam's rational approximation and one Halley step)
+inline double normInv(const double p) {
+  if (p <= 0.0) return -std::numeric_limits<double>::infinity();
+  if (p >= 1.0) return std::numeric_limits<double>::infinity();
+  static const double a[] = {-3.969683028665376e+01, 2.209460984245205e+02,
+    -2.759285104469687e+02, 1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00};
+  static const double b[] = {-5.447609879822406e+01, 1.615858368580409e+02,
+    -1.556989798598866e+02, 6.680131188771972e+01, -1.328068155288572e+01};
+  static const double c[] = {-7.784894002430293e-03, -3.223964580411365e-01,
+    -2.400758277161838e+00, -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00};
+  static const double d[] = {7.784695709041462e-03, 3.224671290700398e-01,
+    2.445134137142996e+00, 3.754408661907416e+00};
+  double x;
+  if (p < 0.02425) {
+    const double q = std::sqrt(-2.0 * std::log(p));
+    x = (((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) /
+        ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1.0);
+  } else if (p > 1.0 - 0.02425) {
+    const double q = std::sqrt(-2.0 * std::log1p(-p));
+    x = -(((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) /
+        ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1.0);
+  } else {
+    const double q = p - 0.5, r = q * q;
+    x = (((((a[0]*r+a[1])*r+a[2])*r+a[3])*r+a[4])*r+a[5])*q /
+        (((((b[0]*r+b[1])*r+b[2])*r+b[3])*r+b[4])*r+1.0);
+  }
+  const double e = normCdf(x) - p;   // Halley refinement
+  const double u = e * std::sqrt(2.0 * M_PI) * std::exp(0.5 * x * x);
+  return x - u / (1.0 + 0.5 * x * u);
+}
+
+/// Probability of N(0,1) in [za, zb], computed on the side that keeps relative accuracy
+inline double normMass(const double za, const double zb) {
+  if (zb <= za) return 0.0;
+  if (za >= 0.0) return normCdf(-za) - normCdf(-zb);
+  return normCdf(zb) - normCdf(za);
+}
+
+/// z in [za, zb] where the mass of N(0,1) in [za, z] is the fraction t of that in [za, zb]
+inline double normInvWithin(const double za, const double zb, const double t) {
+  if (za >= 0.0) {   // upper side: work with the complement
+    const double qa = normCdf(-za), qb = normCdf(-zb);
+    return -normInv(qa - t * (qa - qb));
+  }
+  const double pa = normCdf(za), pb = normCdf(zb);
+  return normInv(pa + t * (pb - pa));
+}
+
 }  // namespace detail
+
+/// Rank histogram prior (Anderson 2010, MWR 138, 4186-4198) with a normal likelihood:
+/// the sorted continuous members split the line into nc + 1 intervals of equal prior mass;
+/// interior intervals (and the lower tail down to the bound, if any) have uniform density,
+/// unbounded tails are normal with the ensemble standard deviation, placed to hold their
+/// share. Posterior masses and the inverse posterior CDF are analytic (products of the
+/// likelihood with uniform or normal pieces). Members at the bound form a point mass.
+inline Status rankHistogramUpdate(const std::vector<double> & yb, const double yo,
+                                  const double r, const Distribution & dist,
+                                  std::vector<double> & ya) {
+  using detail::normCdf; using detail::normPdf; using detail::normInv;
+  using detail::normMass; using detail::normInvWithin;
+  const size_t n = yb.size();
+  ya = yb;
+  const double so = std::sqrt(r);
+
+  // members at the bound (point mass) and sorted continuous members
+  std::vector<size_t> order(n);
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(order.begin(), order.end(), [&](size_t i, size_t j) {return yb[i] < yb[j];});
+  std::vector<size_t> atBound, cont;
+  for (const size_t i : order) {
+    if (dist.hasBound && yb[i] <= dist.bound + dist.boundTolerance) {
+      atBound.push_back(i);
+    } else {
+      cont.push_back(i);
+    }
+  }
+  const size_t n0 = atBound.size(), nc = cont.size();
+  if (nc == 0) return Status::AllAtBound;
+  const double p0 = static_cast<double>(n0) / n;
+  const double b = dist.bound;
+  const double x1 = yb[cont.front()], xn = yb[cont.back()];
+
+  // tail standard deviation: of the continuous members, else their distance to the bound
+  double sd = 0.0;
+  if (nc > 1) {
+    double mean = 0.0;
+    for (const size_t i : cont) mean += yb[i];
+    mean /= nc;
+    for (const size_t i : cont) sd += (yb[i] - mean) * (yb[i] - mean);
+    sd = std::sqrt(sd / (nc - 1));
+  }
+  if (!(sd > 0.0)) {
+    if (dist.hasBound && x1 > b) {
+      sd = x1 - b;
+    } else {
+      return Status::NoSpread;
+    }
+  }
+
+  // pieces: [lo, hi], kind 0 = uniform (density per unit length dens), 1 = point (at lo),
+  // 2 = lower normal tail N(mu, sd) on (-inf, hi], 3 = upper normal tail on [lo, inf)
+  struct Piece {int kind; double lo, hi, prior, mu, mass;};
+  std::vector<Piece> pc;
+  const double share = (1.0 - p0) / (nc + 1);
+  const double zt = normInv(1.0 / (nc + 1));   // < 0
+  const double S2 = sd * sd + r;
+  const double ms = 1.0 / (1.0 / (sd * sd) + 1.0 / r);   // product variance
+  if (n0 > 0) pc.push_back({1, b, b, p0, 0.0, 0.0});
+  if (dist.hasBound) {
+    pc.push_back({0, b, x1, share, 0.0, 0.0});
+  } else {
+    pc.push_back({2, -std::numeric_limits<double>::infinity(), x1, share, x1 - zt * sd, 0.0});
+  }
+  for (size_t k = 0; k + 1 < nc; ++k) {
+    pc.push_back({0, yb[cont[k]], yb[cont[k + 1]], share, 0.0, 0.0});
+  }
+  pc.push_back({3, xn, std::numeric_limits<double>::infinity(), share, xn + zt * sd, 0.0});
+
+  // posterior masses (normal likelihood density at the points, integrated over intervals)
+  double total = 0.0;
+  for (Piece & p : pc) {
+    if (p.kind == 1 || (p.kind == 0 && !(p.hi > p.lo))) {           // point (or tie)
+      p.mass = p.prior * normPdf((p.lo - yo) / so) / so;
+    } else if (p.kind == 0) {
+      p.mass = p.prior / (p.hi - p.lo) * normMass((p.lo - yo) / so, (p.hi - yo) / so);
+    } else {
+      // tail density (prior share is that of N(mu, sd) beyond the edge) times likelihood:
+      // N(mu, sd) N(yo, so) = N(mu - yo; 0, S) N(m*, s*)
+      const double mstar = ms * (p.mu / (sd * sd) + yo / r);
+      const double sstar = std::sqrt(ms);
+      // N(mu, sd) holds 1 / (nc + 1) beyond the edge: scale to the piece's share
+      const double cst = p.prior * (nc + 1) * normPdf((p.mu - yo) / std::sqrt(S2)) /
+                         std::sqrt(S2);
+      p.mass = p.kind == 2 ? cst * normCdf((p.hi - mstar) / sstar)
+                           : cst * normCdf(-(p.lo - mstar) / sstar);
+    }
+    total += p.mass;
+  }
+  if (!(total > 0.0) || !std::isfinite(total)) {
+    return detail::normalUpdate(yb, yo, r, ya) == Status::Updated ? Status::Fallback :
+                                                                    Status::NoSpread;
+  }
+
+  // inverse posterior CDF at probability q
+  auto inverse = [&](const double q) {
+    double target = std::min(std::max(q, 0.0), 1.0) * total;
+    size_t k = 0;
+    for (; k + 1 < pc.size() && target > pc[k].mass; ++k) target -= pc[k].mass;
+    const Piece & p = pc[k];
+    const double t = p.mass > 0.0 ? std::min(std::max(target / p.mass, 0.0), 1.0) : 0.0;
+    if (p.kind == 1 || (p.kind == 0 && !(p.hi > p.lo))) return p.lo;
+    if (p.kind == 0) {
+      return yo + so * normInvWithin((p.lo - yo) / so, (p.hi - yo) / so, t);
+    }
+    const double mstar = ms * (p.mu / (sd * sd) + yo / r);
+    const double sstar = std::sqrt(ms);
+    if (p.kind == 2) {
+      return mstar + sstar * normInvWithin(-std::numeric_limits<double>::infinity(),
+                                           (p.hi - mstar) / sstar, t);
+    }
+    return mstar + sstar * normInvWithin((p.lo - mstar) / sstar,
+                                         std::numeric_limits<double>::infinity(), t);
+  };
+
+  // prior quantiles: point-mass members p0 (rank + 0.5) / n0, continuous member of rank k
+  // (1-based) p0 + (1 - p0) k / (nc + 1)
+  for (size_t k = 0; k < n0; ++k) ya[atBound[k]] = inverse(p0 * (k + 0.5) / n0);
+  for (size_t k = 0; k < nc; ++k) ya[cont[k]] = inverse(p0 + share * (k + 1));
+  return Status::Updated;
+}
 
 /// Updates the full prior members \p yb (one observed quantity) to \p ya.
 /// \p r is the observation error variance; \p nquad the number of quadrature nodes.
@@ -126,6 +303,7 @@ inline Status update(const std::vector<double> & yb, const double yo, const doub
   ya = yb;
   if (n < 2) return Status::NoSpread;
   if (dist.prior == Prior::Normal) return detail::normalUpdate(yb, yo, r, ya);
+  if (dist.prior == Prior::RankHistogram) return rankHistogramUpdate(yb, yo, r, dist, ya);
 
   // members at the bound and the continuous part, x = y - bound > 0
   const double b = dist.bound;

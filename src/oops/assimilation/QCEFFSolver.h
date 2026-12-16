@@ -24,21 +24,27 @@ namespace oops {
 
 /// Quantile-conserving ensemble filter (Anderson 2022, 2023, 2024) in the sequential
 /// two-step framework: the observation prior ensemble of each observation is updated by
-/// a quantile-conserving filter (normal, gamma or lognormal prior, optionally with a point
-/// mass at a lower bound, and a normal likelihood); the increments are then regressed onto
-/// the remaining observation priors and the state, as in the EAKF (SequentialEnsembleSolver).
+/// a quantile-conserving filter with a normal likelihood. By default the prior is the rank
+/// histogram of the ensemble (Anderson 2010), so its shape is set by the ensemble itself;
+/// only a physical lower bound may be given. Parametric priors (normal, gamma, lognormal,
+/// optionally with a point mass at a lower bound) are available. The increments are then
+/// regressed onto the remaining observation priors and the state, as in the EAKF
+/// (SequentialEnsembleSolver).
 /// With all priors normal the update is the EAKF.
 ///
 /// \code{.yaml}
 /// local ensemble DA:
 ///   solver: QCEFF
 ///   qceff:
-///     default: {prior: normal}          # optional, normal by default
+///     default: {prior: rank histogram}  # optional; the rank histogram is the default
 ///     obs spaces:                       # by obs space name (obs space.name)
 ///     - name: Radar reflectivity
-///       prior: gamma                    # normal | gamma | lognormal
-///       lower bound: -10.0              # default 0
-///       point mass at bound: true       # default false
+///       lower bound: -10.0              # physical bound; members there form a point mass
+///     - name: Radiosonde
+///       prior: normal                   # rank histogram | normal | gamma | lognormal
+///     - name: Precipitation
+///       prior: gamma                    # parametric: lower bound default 0,
+///       point mass at bound: true       #   point mass at bound default false
 ///       bound tolerance: 1.0e-6         # members <= bound + tolerance are at the bound
 ///     quadrature points: 2000           # default 2000
 /// \endcode
@@ -118,9 +124,11 @@ QCEFFSolver<MODEL, OBS>::QCEFFSolver(ObsSpaces_ & obspaces, const Geometry_ & ge
   for (size_t jj = 0; jj < obspaces.size(); ++jj) {
     const qceff::Distribution & d = dist_[jj];
     const std::string prior = d.prior == qceff::Prior::Normal ? "normal (EAKF)" :
-                              d.prior == qceff::Prior::Gamma ? "gamma" : "lognormal";
+                              d.prior == qceff::Prior::Gamma ? "gamma" :
+                              d.prior == qceff::Prior::Lognormal ? "lognormal" :
+                              "rank histogram";
     Log::info() << "  " << obspaces[jj].obsname() << ": " << prior;
-    if (d.prior != qceff::Prior::Normal) {
+    if (d.hasBound) {
       Log::info() << ", lower bound " << d.bound
                   << (d.pointMass ? ", point mass at the bound" : "");
     }
@@ -133,12 +141,22 @@ QCEFFSolver<MODEL, OBS>::QCEFFSolver(ObsSpaces_ & obspaces, const Geometry_ & ge
 template <typename MODEL, typename OBS>
 qceff::Distribution QCEFFSolver<MODEL, OBS>::readDistribution(const eckit::Configuration & c) {
   qceff::Distribution d;
-  d.prior = qceff::priorFromString(c.getString("prior", "normal"));
-  d.bound = c.getDouble("lower bound", 0.0);
-  d.pointMass = c.getBool("point mass at bound", false);
+  d.prior = qceff::priorFromString(c.getString("prior", "rank histogram"));
   d.boundTolerance = c.getDouble("bound tolerance", 1.0e-6);
-  if (d.pointMass && d.prior == qceff::Prior::Normal) {
-    throw eckit::BadValue("qceff: 'point mass at bound' needs a gamma or lognormal prior");
+  if (d.prior == qceff::Prior::RankHistogram) {
+    // shape from the ensemble; only the physical bound (if any) is given. Members at the
+    // bound always form a point mass.
+    d.hasBound = c.has("lower bound");
+    d.bound = c.getDouble("lower bound", 0.0);
+    d.pointMass = true;
+  } else if (d.prior == qceff::Prior::Normal) {
+    if (c.has("lower bound") || c.getBool("point mass at bound", false)) {
+      throw eckit::BadValue("qceff: a normal prior has no bound");
+    }
+  } else {
+    d.hasBound = true;
+    d.bound = c.getDouble("lower bound", 0.0);
+    d.pointMass = c.getBool("point mass at bound", false);
   }
   return d;
 }

@@ -131,6 +131,7 @@ list( APPEND l95_test_input
   testinput/pseudomodel_state4d.yaml
   testinput/qceff_gamma.yaml
   testinput/qceff_normal.yaml
+  testinput/qceff_rhf.yaml
   testinput/sequential_enkf.yaml
   testinput/simplifiedl95_DRGMRESR.yaml
   testinput/simplifiedl95_DRIPCG.yaml
@@ -961,6 +962,12 @@ ecbuild_add_test( TARGET test_l95_sequential_enkf
 ecbuild_add_test( TARGET test_l95_qceff_normal
                   COMMAND l95_letkf.x
                   ARGS testinput/qceff_normal.yaml
+                  TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
+
+# QCEFF with the default rank histogram prior, shape from the ensemble (run only)
+ecbuild_add_test( TARGET test_l95_qceff_rhf
+                  COMMAND l95_letkf.x
+                  ARGS testinput/qceff_rhf.yaml
                   TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
 
 # QCEFF with a gamma prior (run only)
