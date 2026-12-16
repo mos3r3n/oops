@@ -426,7 +426,8 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
 
   // one broadcast per observation: prior (perturbations, or full probit values), increments
   // and location
-  std::vector<double> bcast(2 * nmem + 3);
+  // (and obs space)
+  std::vector<double> bcast(2 * nmem + 4);
   std::vector<bool> assimilated(nobs_local, false);
   std::vector<double> phys(nmem);
 
@@ -442,6 +443,7 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     Eigen::VectorXf yb_k(nmem);
     Eigen::VectorXf delta_y_k(nmem);
     eckit::geometry::Point3 y_location;
+    size_t y_space = 0;
 
     // calculate the observation increment (if PE owns this ob)
     if (obOwnedByThisPE) {
@@ -454,6 +456,7 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
       const double oberr_k = std::max(1.0 / invVarR(jown), 1e-12);
       yb_k = yb.col(jown);
       y_location = locations[jown];
+      y_space = obsSpaceOf[jown];
 
       if (!probit_) {
         // calculate the observation ensemble increments (if PE owns this ob)
@@ -487,6 +490,7 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
         bcast[nmem + im] = delta_y_k(im);
       }
       for (size_t jc = 0; jc < 3; ++jc) bcast[2 * nmem + jc] = y_location[jc];
+      bcast[2 * nmem + 3] = y_space;
     }
 
     // broadcast the packed data to all PEs
@@ -498,6 +502,7 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
       }
       y_location = eckit::geometry::Point3(bcast[2 * nmem], bcast[2 * nmem + 1],
                                            bcast[2 * nmem + 2]);
+      y_space = static_cast<size_t>(bcast[2 * nmem + 3]);
     }
 
     // compute deviations for observation ensemble, and squared norm, for use later.
@@ -513,8 +518,11 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
       // iterate over all observation prior ensembles on this PE not assimilated yet
       for (Eigen::Index jj = 0; jj < nobs_local; ++jj) {
         if (assimilated[jj]) continue;
-        // calculate localization between the two obs
-        double localization = this->obsloc().computeLocalization(locations[jj], y_location);
+        // calculate localization between the two obs, with the localization of the obs
+        // space of the observation being assimilated (the product over all obs spaces made
+        // it rho^(number of obs spaces))
+        double localization = this->obsloc().computeLocalization(locations[jj], y_location,
+                                                                 y_space);
 
         // if localization > 0.0, update the observation prior ensemble
         if (localization > 0.0)  {
@@ -543,7 +551,8 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
         const GeometryIterator_ & geomItr = gridIters[ig];
         // calculate localization between this grid point and the observation
         // location, and skip update if localization <= 0.0
-        double localization = this->obsloc().computeLocalization(gridPoints[ig], y_location);
+        double localization = this->obsloc().computeLocalization(gridPoints[ig], y_location,
+                                                                 y_space);
         if (localization <= 0.0) continue;
 
         // for each time

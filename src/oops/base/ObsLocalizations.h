@@ -43,6 +43,15 @@ class ObsLocalizations : public util::Printable,
                            Observations_ & obsvectors) const;
   double computeLocalization(const eckit::geometry::Point3 & point1,
                              const eckit::geometry::Point3 & point2) const;
+  /// Localization between two points with the localizations of obs space \p jj only
+  double computeLocalization(const eckit::geometry::Point3 & point1,
+                             const eckit::geometry::Point3 & point2, const size_t jj) const {
+    double localization = 1.0;
+    for (size_t oli = 0; oli < local_[jj].size(); ++oli) {
+      if (local_[jj][oli]) localization *= local_[jj][oli]->computeLocalization(point1, point2);
+    }
+    return localization;
+  }
 
   /// Dense localization of obs space \p jj only (as computeLocalization does for all)
   template <typename OBSVECTOR>

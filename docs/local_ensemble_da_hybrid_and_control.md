@@ -481,3 +481,12 @@ DART f27b792, Nov 2026): bounded normal rank histogram (BNRH).
   case to 1e-16. `likelihood: exact` agrees with a quadrature of the BNRH density times the
   normal likelihood to 3e-6 of the spread.
 - Gamma and lognormal priors are not DART's (DART's gamma filter uses a gamma likelihood).
+
+### Sequential solvers: localization of the observation's own obs space (2026-12-16)
+
+The sequential solvers (EAKF, QCEFF) localized each observation with
+`ObsLocalizations::computeLocalization(Point3, Point3)`, the product of the localizations of
+all obs spaces: with n obs spaces of the same Gaspari-Cohn localization the weight was rho^n
+(rho^4 in the MPAS-JEDI lgetkf observations), a much shorter effective lengthscale. Now the
+localization of the obs space of the observation being assimilated is used (new overload with
+the obs space index, which is broadcast with the observation). Single obs space (L95): no change.
