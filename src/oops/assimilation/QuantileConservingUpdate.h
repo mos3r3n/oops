@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -260,6 +261,9 @@ class Bnrh {
   double memberQuantile(const size_t i) const {return qm_[i];}
   /// quantile of the k-th sorted member
   double sortedQuantile(const size_t k) const {return qs_[k];}
+  /// frees the quantiles in member order (memberQuantile unusable afterwards; the CDF and its
+  /// inverse need only the sorted members and their quantiles)
+  void releaseMemberQuantiles() {std::vector<double>().swap(qm_);}
 
   /// Lower tail as a normal on [zlo, zhi] in units of (x - meanL) / sd, with its amplitude;
   /// uniform: true when the tail is uniform between the bound and the smallest member
@@ -476,9 +480,11 @@ class RankHistogramTransform {
   bool active() const {return B_.active();}
   bool atBound(const double x) const {return B_.atBound(x);}
 
-  /// Probit of the prior members (their BNRH quantiles; equal members share one)
-  void priorProbit(const double * /*x*/, const size_t n, double * z) const {
+  /// Probit of the prior members (their BNRH quantiles; equal members share one). Call once,
+  /// after fit: the member-order quantiles are then freed.
+  void priorProbit(const double * /*x*/, const size_t n, double * z) {
     for (size_t i = 0; i < n; ++i) z[i] = clip(detail::normInv(B_.memberQuantile(i)));
+    B_.releaseMemberQuantiles();
   }
 
   /// Probit of any value, limited to |z| <= 37 (normal tail probabilities underflow beyond)
@@ -826,27 +832,38 @@ class KdeTransform {
 /// Probit transform of either kind (rank histogram or KDE)
 class ProbitTransform {
  public:
+  /// Fits; inactive (identity, and nothing kept) without prior spread
   bool fit(const bool kde, const double * x, const size_t n, const bool hasBound,
            const double bound, const double tol) {
-    kde_ = kde;
-    return kde ? K_.fit(x, n, hasBound, bound, tol) : R_.fit(x, n, hasBound, bound, tol);
-  }
-  bool active() const {return kde_ ? K_.active() : R_.active();}
-  bool atBound(const double x) const {return kde_ ? K_.atBound(x) : R_.atBound(x);}
-  void priorProbit(const double * x, const size_t n, double * z) const {
-    if (kde_) {
-      K_.priorProbit(x, n, z);
+    R_.reset();
+    K_.reset();
+    if (kde) {
+      K_ = std::make_unique<KdeTransform>();
+      if (!K_->fit(x, n, hasBound, bound, tol)) K_.reset();
     } else {
-      R_.priorProbit(x, n, z);
+      R_ = std::make_unique<RankHistogramTransform>();
+      if (!R_->fit(x, n, hasBound, bound, tol)) R_.reset();
+    }
+    return active();
+  }
+  bool active() const {return static_cast<bool>(R_) || static_cast<bool>(K_);}
+  bool atBound(const double x) const {
+    return R_ ? R_->atBound(x) : (K_ ? K_->atBound(x) : false);
+  }
+  /// Call once, after fit
+  void priorProbit(const double * x, const size_t n, double * z) {
+    if (K_) {
+      K_->priorProbit(x, n, z);
+    } else if (R_) {
+      R_->priorProbit(x, n, z);
     }
   }
-  double probit(const double x) const {return kde_ ? K_.probit(x) : R_.probit(x);}
-  double value(const double z) const {return kde_ ? K_.value(z) : R_.value(z);}
+  double probit(const double x) const {return R_ ? R_->probit(x) : (K_ ? K_->probit(x) : x);}
+  double value(const double z) const {return R_ ? R_->value(z) : (K_ ? K_->value(z) : z);}
 
  private:
-  bool kde_ = false;
-  RankHistogramTransform R_;
-  KdeTransform K_;
+  std::unique_ptr<RankHistogramTransform> R_;
+  std::unique_ptr<KdeTransform> K_;
 };
 
 /// Updates the full prior members \p yb (one observed quantity) to \p ya.

@@ -575,3 +575,8 @@ replaces. Now:
 Tests whose yaml has inflation change: L95 sequential_enkf (rtps 0.5, rtpp 0.5, mult 1.1) and
 the qceff tests built from it, QG sequential_enkf (rtpp 0.5, mult 1.1): references must be
 regenerated. The MPAS-JEDI sequential ctests have no inflation (unchanged).
+
+Memory (2026-12-16): a probit transform keeps only the transform in use (rank histogram or KDE),
+nothing for values without prior spread, and the rank histogram frees its member-order
+quantiles after the prior probits (it keeps the sorted members and their quantiles: 2n doubles
+per transformed value).
