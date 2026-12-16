@@ -29,6 +29,7 @@
 #include "oops/base/ObsSpaces.h"
 #include "oops/base/StateSet.h"
 
+#include "oops/assimilation/ETKFLinearAlgebra.h"
 #include "oops/assimilation/LocalEnsembleSolver.h"
 #include "oops/assimilation/QuantileConservingUpdate.h"
 
@@ -232,8 +233,9 @@ SequentialEnsembleSolver<MODEL, OBS>::SequentialEnsembleSolver(ObsSpaces_ & obsp
     throw eckit::BadValue("sequential: 'state bounds' are used by 'probit regression: true'");
   }
   Log::info() << "Sequential ensemble DA: observation order " << order
-              << (probit_ ? ", regression in probit space (rank histogram transforms)" :
-                            ", linear regression") << std::endl;
+              << (probit_ ? (stateKde_ ? ", regression in probit space (state: KDE transforms)"
+                                       : ", regression in probit space (state: rank histogram "
+                                         "transforms)") : ", linear regression") << std::endl;
 }
 
 // -----------------------------------------------------------------------------
@@ -479,6 +481,16 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
         ana_pert.packEigen(Xc[ig][itime], gridIters[ig], itime);
       }
     }
+  }
+
+  // prior multiplicative inflation ("inflation: mult", as the LETKF's prior covariance
+  // factor): state and observation prior perturbations scaled by sqrt(mult)
+  const double mult = this->inflopt_.getDouble("mult", 1.0);
+  if (mult > 0.0 && mult != 1.0) {
+    const double s = std::sqrt(mult);
+    for (auto & Xt : Xc) for (Eigen::MatrixXd & X : Xt) X *= s;
+    yb *= static_cast<float>(s);
+    Log::info() << "Sequential ensemble DA: prior multiplicative inflation " << mult << std::endl;
   }
 
   // spatial pruning (optional): columns and local observations sorted by latitude; for an
@@ -757,8 +769,10 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     }
   }
 
-  // back from probit space (physical values minus the mean, or control), and write the
-  // local state ensembles back
+  // back from probit space (physical values minus the mean, or control), posterior
+  // inflation, and write the local state ensembles back
+  const bool posteriorInflation = this->inflopt_.getDouble("rtps", 0.0) > 0.0 ||
+                                  this->inflopt_.getDouble("rtpp", 0.0) > 0.0;
   {
     util::Timer timer(classname(), "unpackState");
     for (size_t ig = 0; ig < gridIters.size(); ++ig) {
@@ -774,6 +788,16 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
               Z(iv, i) = x - M(iv, 0);
             }
           }
+        }
+        // posterior inflation (RTPP, RTPS) of the analysis perturbations about the analysis
+        // mean, relative to the (uninflated) background perturbations, as the LETKF
+        if (posteriorInflation) {
+          Eigen::MatrixXd Xb;
+          bkg_pert.packEigen(Xb, gridIters[ig], itime);
+          const Eigen::VectorXd meanA = Z.rowwise().mean();
+          Eigen::MatrixXd A = Z.colwise() - meanA;
+          ETKF_posteriorInflation(Xb, A, this->inflopt_);
+          Z = A.colwise() + meanA;
         }
         ana_pert.setEigen(Z, gridIters[ig], itime);
       }

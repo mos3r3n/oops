@@ -561,3 +561,17 @@ bound as a point mass. Observations with `prior: kde` also use the KDE probit tr
 - In a toy sequential two-step filter (200 points, 400 observations) with 5 members the KDE
   keeps more spread than the rank histogram (0.095 against 0.076; EAKF 0.123) and has a smaller
   error (0.152 against 0.193; EAKF 0.157); with 30 members the three are alike.
+
+### Sequential solvers: inflation was ignored (2026-12-16)
+
+The sequential solvers (EAKF, QCEFF; also upstream) did not apply `local ensemble DA.inflation`:
+the LETKF/GETKF apply it inside their local update, which the sequential measurementUpdate
+replaces. Now:
+- `mult`: prior multiplicative inflation as the LETKF's prior covariance factor, i.e. the state
+  and observation prior perturbations are scaled by sqrt(mult) before the loop;
+- `rtpp`, `rtps`: posterior inflation (ETKF_posteriorInflation, as the LETKF) of the analysis
+  perturbations about the analysis mean, against the uninflated background perturbations, at
+  every grid point after the loop (after the inverse probit transform).
+Tests whose yaml has inflation change: L95 sequential_enkf (rtps 0.5, rtpp 0.5, mult 1.1) and
+the qceff tests built from it, QG sequential_enkf (rtpp 0.5, mult 1.1): references must be
+regenerated. The MPAS-JEDI sequential ctests have no inflation (unchanged).
