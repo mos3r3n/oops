@@ -120,7 +120,9 @@ inline double inverseCdf(const std::vector<double> & u, const std::vector<double
 
 /// Standard normal CDF and its complement, accurate in the tails
 inline double normCdf(const double z) {return 0.5 * std::erfc(-z / std::sqrt(2.0));}
-inline double normPdf(const double z) {return std::exp(-0.5 * z * z) / std::sqrt(2.0 * M_PI);}
+inline double normPdf(const double z) {
+  return std::exp(-0.5 * z * z) / std::sqrt(2.0 * 3.14159265358979323846);
+}
 
 /// Inverse standard normal CDF (Acklam's rational approximation and one Halley step)
 inline double normInv(const double p) {
@@ -149,7 +151,7 @@ inline double normInv(const double p) {
         (((((b[0]*r+b[1])*r+b[2])*r+b[3])*r+b[4])*r+1.0);
   }
   const double e = normCdf(x) - p;   // Halley refinement
-  const double u = e * std::sqrt(2.0 * M_PI) * std::exp(0.5 * x * x);
+  const double u = e * std::sqrt(2.0 * 3.14159265358979323846) * std::exp(0.5 * x * x);
   return x - u / (1.0 + 0.5 * x * u);
 }
 

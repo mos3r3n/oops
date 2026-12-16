@@ -206,24 +206,30 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   ana_pert = bkg_pert;
 
   // prep the local variables that are needed
+  // observations used: assimilated, and valid in omb, yo, R and every member's H(x), so that
+  // all packed vectors hold the same observations in the same order
   Departures_ mask(this->obspaces_);
   mask.ones();
   this->applyAssimilatedMask(mask);
+  const Observations<OBS> yobs(this->obspaces_, "ObsValue");
+  Observations<OBS> yzero(yobs);
+  yzero.zero();
+  const Departures_ yodep = yobs - yzero;
+  mask.mask(yodep);
+  mask.mask(this->omb_);
+  mask.mask(*this->invVarR_);
+  for (size_t jm = 0; jm < this->Yb_->size(); ++jm) mask.mask(this->Yb_->getData(jm));
   Eigen::VectorXd omb = this->omb_.packEigen(mask);
-  Eigen::VectorXd yo;
-  {
-    const Observations<OBS> yobs(this->obspaces_, "ObsValue");
-    Observations<OBS> yzero(yobs);
-    yzero.zero();
-    const Departures_ yodep = yobs - yzero;
-    yo = yodep.packEigen(mask);
-  }
+  Eigen::VectorXd yo = yodep.packEigen(mask);
   Eigen::MatrixXf yb = (this->Yb_)->packEigen(mask);
   Eigen::VectorXd invVarR = this->invVarR_->packEigen(mask);
+  ASSERT(yo.size() == omb.size() && invVarR.size() == omb.size() && yb.cols() == omb.size());
   std::vector<double> maskVec;  // 1.0 where valid, some other crazy number where masked out
+  std::vector<size_t> maskSize;  // serialized size per obs space
   for (size_t i = 0; i < mask.size(); ++i) {
     std::vector<double> maskVecSub;
     mask[i].serialize(maskVecSub);
+    maskSize.push_back(maskVecSub.size());
     maskVec.insert(maskVec.end(), maskVecSub.begin(), maskVecSub.end());
   }
 
@@ -246,9 +252,18 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   std::vector<double>::iterator maskVecItr = maskVec.begin();
   for (size_t obSpaceIdx = 0; obSpaceIdx < this->obspaces_.size(); obSpaceIdx++) {
     const ObsSpace_ & obspace = this->obspaces_[obSpaceIdx];
-    // note, max(1,...) is used because some toy models return 0 variables (e.g. L95)
-    const size_t nObspaceVars = std::max(static_cast<size_t>(1),
-                                         obspace.obsvariables().size());
+    // variables per location: from the serialized vector (the variables of the departures,
+    // e.g. the assimilated ones, may differ from the simulated ones)
+    size_t nlocs = 0;
+    for (ObservationIterator_ iter = obspace.begin(); iter != obspace.end(); ++iter) ++nlocs;
+    if (nlocs == 0) {
+      maskVecItr += maskSize[obSpaceIdx];
+      continue;
+    }
+    if (maskSize[obSpaceIdx] % nlocs != 0) {
+      ABORT("SequentialEnsembleSolver: departures size is not a multiple of the locations");
+    }
+    const size_t nObspaceVars = maskSize[obSpaceIdx] / nlocs;
     for (ObservationIterator_ iter = obspace.begin(); iter != obspace.end(); ++iter) {
       // the serialized mask is (location, variable) ordered, one entry per variable
       for (size_t jj = 0; jj < nObspaceVars; jj++) {
