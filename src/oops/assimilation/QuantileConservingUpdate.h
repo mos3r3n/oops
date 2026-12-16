@@ -294,6 +294,134 @@ inline Status rankHistogramUpdate(const std::vector<double> & yb, const double y
   return Status::Updated;
 }
 
+/// Probit transform z = Phi^-1(F(x)) with F the rank-histogram CDF of a prior ensemble, the
+/// same pieces as rankHistogramUpdate (QCEFF Part II, Anderson 2023). The transform is fitted
+/// to the prior and kept for the posterior. Members at the lower bound (if any) form a point
+/// mass; values at the bound map to the top of its quantile range.
+class RankHistogramTransform {
+ public:
+  /// Fits to the n members x; false (identity, inactive) if there is no continuous spread.
+  bool fit(const double * x, const size_t n, const bool hasBound, const double bound,
+           const double tol) {
+    active_ = false;
+    hasBound_ = hasBound;
+    bound_ = bound;
+    tol_ = tol;
+    xs_.clear();
+    n0_ = 0;
+    for (size_t i = 0; i < n; ++i) {
+      if (atBound(x[i])) {
+        ++n0_;
+      } else {
+        xs_.push_back(x[i]);
+      }
+    }
+    const size_t nc = xs_.size();
+    if (nc == 0) return false;
+    std::sort(xs_.begin(), xs_.end());
+    p0_ = static_cast<double>(n0_) / n;
+    share_ = (1.0 - p0_) / (nc + 1);
+    sd_ = 0.0;
+    if (nc > 1) {
+      const double mean = std::accumulate(xs_.begin(), xs_.end(), 0.0) / nc;
+      for (const double v : xs_) sd_ += (v - mean) * (v - mean);
+      sd_ = std::sqrt(sd_ / (nc - 1));
+    }
+    if (!(sd_ > 0.0)) {
+      if (hasBound_ && xs_.front() > bound_) {
+        sd_ = xs_.front() - bound_;
+      } else {
+        return false;
+      }
+    }
+    const double zt = detail::normInv(1.0 / (nc + 1));
+    mul_ = xs_.front() - zt * sd_;
+    muu_ = xs_.back() + zt * sd_;
+    active_ = true;
+    return true;
+  }
+
+  bool active() const {return active_;}
+  bool atBound(const double x) const {return hasBound_ && x <= bound_ + tol_;}
+
+  /// Probit of the prior members by rank: point-mass members p0 (r + 0.5) / n0, continuous
+  /// member of rank k (1-based) p0 + (1 - p0) k / (nc + 1); ties get distinct values.
+  void priorProbit(const double * x, const size_t n, double * z) const {
+    std::vector<size_t> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](size_t i, size_t j) {return x[i] < x[j];});
+    size_t r0 = 0, rc = 0;
+    for (const size_t i : order) {
+      if (atBound(x[i])) {
+        z[i] = detail::normInv(p0_ * (r0 + 0.5) / n0_);
+        ++r0;
+      } else {
+        ++rc;
+        z[i] = probitOfQuantile(p0_ + share_ * rc, share_ * (xs_.size() + 1 - rc));
+      }
+    }
+  }
+
+  /// Probit of any value (posterior members), limited to |z| <= zmax_ (37: beyond, the normal
+  /// tail probabilities underflow)
+  double probit(const double x) const {
+    return std::min(std::max(probitRaw(x), -zmax_), zmax_);
+  }
+
+  /// Inverse transform
+  double value(const double z) const {
+    return valueRaw(std::min(std::max(z, -zmax_), zmax_));
+  }
+
+ private:
+  double probitRaw(const double x) const {
+    const size_t nc = xs_.size();
+    if (atBound(x)) return detail::normInv(p0_ * (n0_ + 0.5) / (n0_ + 1));
+    if (x < xs_.front()) {
+      if (hasBound_) {
+        const double w = xs_.front() - bound_;
+        return detail::normInv(p0_ + share_ * std::max(x - bound_, 0.0) / w);
+      }
+      return detail::normInv((1.0 - p0_) * detail::normCdf((x - mul_) / sd_));
+    }
+    if (x >= xs_.back()) {   // upper tail, from the complement
+      return -detail::normInv((1.0 - p0_) * detail::normCdf(-(x - muu_) / sd_));
+    }
+    const size_t k = std::upper_bound(xs_.begin(), xs_.end(), x) - xs_.begin() - 1;
+    const double w = xs_[k + 1] - xs_[k];
+    const double t = w > 0.0 ? (x - xs_[k]) / w : 0.0;
+    return probitOfQuantile(p0_ + share_ * (k + 1 + t), share_ * (nc - k - t));
+  }
+
+  double valueRaw(const double z) const {
+    const size_t nc = xs_.size();
+    const double q = detail::normCdf(z);
+    const double qc = detail::normCdf(-z);   // 1 - q, accurate in the upper tail
+    if (hasBound_ && q < p0_) return bound_;
+    if (q < p0_ + share_) {
+      if (hasBound_) return bound_ + (q - p0_) / share_ * (xs_.front() - bound_);
+      return mul_ + sd_ * detail::normInv(q / (1.0 - p0_));
+    }
+    if (qc < share_) return muu_ - sd_ * detail::normInv(qc / (1.0 - p0_));
+    double pos = (q - p0_) / share_ - 1.0;   // in [0, nc - 1]
+    pos = std::min(std::max(pos, 0.0), static_cast<double>(nc - 1));
+    const size_t k = std::min(static_cast<size_t>(pos), nc - 2);
+    return xs_[k] + (pos - k) * (xs_[k + 1] - xs_[k]);
+  }
+
+  /// Phi^-1 of a quantile q given also its complement qc = 1 - q (accurate near 1)
+  static double probitOfQuantile(const double q, const double qc) {
+    return q < 0.5 ? detail::normInv(q) : -detail::normInv(qc);
+  }
+
+  static constexpr double zmax_ = 37.0;
+  bool active_ = false;
+  bool hasBound_ = false;
+  double bound_ = 0.0, tol_ = 0.0, p0_ = 0.0, share_ = 0.0, sd_ = 0.0, mul_ = 0.0, muu_ = 0.0;
+  size_t n0_ = 0;
+  std::vector<double> xs_;   ///< sorted continuous members
+};
+
 /// Updates the full prior members \p yb (one observed quantity) to \p ya.
 /// \p r is the observation error variance; \p nquad the number of quadrature nodes.
 inline Status update(const std::vector<double> & yb, const double yo, const double r,

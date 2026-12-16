@@ -74,6 +74,13 @@ class QCEFFSolver : public SequentialEnsembleSolver<MODEL, OBS> {
 
   void finalizeUpdate() override;
 
+  bool obsLowerBound(const size_t jspace, double & bound, double & tol) const override {
+    if (!dist_[jspace].hasBound) return false;
+    bound = dist_[jspace].bound;
+    tol = dist_[jspace].boundTolerance;
+    return true;
+  }
+
  private:
   static qceff::Distribution readDistribution(const eckit::Configuration & conf);
 

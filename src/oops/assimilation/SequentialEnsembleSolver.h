@@ -10,11 +10,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <numeric>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "eckit/config/Configuration.h"
+#include "eckit/config/LocalConfiguration.h"
+#include "eckit/exception/Exceptions.h"
 #include "oops/base/Geometry.h"
 #include "oops/base/ObsErrors.h"
 #include "oops/base/Observations.h"
@@ -23,8 +27,11 @@
 #include "oops/base/StateSet.h"
 
 #include "oops/assimilation/LocalEnsembleSolver.h"
+#include "oops/assimilation/QuantileConservingUpdate.h"
 
 #include "oops/util/abor1_cpp.h"
+#include "oops/util/Logger.h"
+#include "oops/util/Timer.h"
 
 namespace oops {
 
@@ -35,6 +42,28 @@ namespace oops {
 /// Anderson, J. L., & Collins, N. (2007). Scalable implementations of ensemble
 /// filter algorithms for data assimilation. Journal of Atmospheric and Oceanic
 /// Technology, 24(8), 1452-1463.
+///
+/// Options (all solvers derived from this class, e.g. EAKF, QCEFF):
+/// \code{.yaml}
+/// local ensemble DA:
+///   sequential:
+///     observation order: location      # "as read" (default) or "location": sorted by obs
+///                                      # space, variable, location and value, independent
+///                                      # of the number of tasks
+///     probit regression: true          # default false; QCEFF Part II (Anderson 2023)
+///     state bounds:                    # lower bounds of state variables (probit regression)
+///     - variables: [qrain, qsnow, qgraupel]
+///       lower bound: 0.0
+///       bound tolerance: 1.0e-12       # default 1e-12
+/// \endcode
+///
+/// With probit regression, every observation prior ensemble and every state value (each
+/// grid point, level and variable) is mapped to z = Phi^-1(F(x)), F the rank-histogram CDF of
+/// its prior ensemble (with a point mass at the lower bound, if one is given). The increments
+/// of each observation are computed in physical space (obsEnsembleUpdate), mapped to probit
+/// space with the prior transform of that observation, and regressed linearly in probit space
+/// onto the other observations and the state, which are mapped back at the end. Values with
+/// no prior spread are not transformed.
 ///
 /// TODO(Travis) We are using LocalEnsembleSolver as base class for SequentialEnsembleSolver
 /// mainly to  use the hofx code. Instead, LocalEnsembleSolver should have common
@@ -99,6 +128,33 @@ class SequentialEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
 
   /// Called once after the loop over all observations (statistics of derived classes)
   virtual void finalizeUpdate() {}
+
+  /// Lower bound of the observations of obs space \p jspace, for the probit transform
+  virtual bool obsLowerBound(const size_t /*jspace*/, double & /*bound*/,
+                             double & /*tolerance*/) const {return false;}
+
+ private:
+  struct StateBound {
+    std::vector<std::string> variables;
+    double bound;
+    double tolerance;
+  };
+
+  /// Lower bound of the state variable \p var for the probit transform
+  bool stateLowerBound(const std::string & var, double & bound, double & tol) const {
+    for (const StateBound & sb : stateBounds_) {
+      if (std::find(sb.variables.begin(), sb.variables.end(), var) != sb.variables.end()) {
+        bound = sb.bound;
+        tol = sb.tolerance;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool orderByLocation_;
+  bool probit_;
+  std::vector<StateBound> stateBounds_;
 };
 
 // -----------------------------------------------------------------------------
@@ -110,8 +166,32 @@ SequentialEnsembleSolver<MODEL, OBS>::SequentialEnsembleSolver(ObsSpaces_ & obsp
                                                      size_t nens,
                                                      const StateSet_ & xbmean,
                                                      const Variables & incvars)
-      : LocalEnsembleSolver<MODEL, OBS>(obspaces, geometry, config, nens, xbmean, incvars)
-  { }
+      : LocalEnsembleSolver<MODEL, OBS>(obspaces, geometry, config, nens, xbmean, incvars),
+        orderByLocation_(false), probit_(false)
+{
+  const eckit::LocalConfiguration seq = config.has("local ensemble DA.sequential") ?
+      eckit::LocalConfiguration(config, "local ensemble DA.sequential") :
+      eckit::LocalConfiguration();
+  const std::string order = seq.getString("observation order", "as read");
+  if (order == "location") {
+    orderByLocation_ = true;
+  } else if (order != "as read") {
+    throw eckit::BadValue("sequential: 'observation order' must be 'as read' or 'location'");
+  }
+  probit_ = seq.getBool("probit regression", false);
+  if (seq.has("state bounds")) {
+    for (const eckit::LocalConfiguration & bc : seq.getSubConfigurations("state bounds")) {
+      stateBounds_.push_back({bc.getStringVector("variables"), bc.getDouble("lower bound"),
+                              bc.getDouble("bound tolerance", 1.0e-12)});
+    }
+  }
+  if (!stateBounds_.empty() && !probit_) {
+    throw eckit::BadValue("sequential: 'state bounds' are used by 'probit regression: true'");
+  }
+  Log::info() << "Sequential ensemble DA: observation order " << order
+              << (probit_ ? ", regression in probit space (rank histogram transforms)" :
+                            ", linear regression") << std::endl;
+}
 
 // -----------------------------------------------------------------------------
 
@@ -183,17 +263,13 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   }
   ASSERT(static_cast<Eigen::Index>(locations.size()) == omb.size());
 
-  // create a distributed list of which PE owns which observations
+  // global order of the observations: (owner task, local index)
   const int nobs_local = omb.size();
   int nobs_global;
   comm.allReduce(nobs_local, nobs_global, eckit::mpi::sum());
-  std::vector<int> obOwnerRank(nobs_global);
+  std::vector<std::pair<int, int>> obsOrder;
+  obsOrder.reserve(nobs_global);
   {
-    // TODO(Travis) change this to a round-robin distribution (or get the indexes
-    // from ioda?) Right now this processes the obs in PE order, which is not ideal as
-    // it will lead to changes in answers with changes in PE count (since
-    // sequential EnKF is sensitive to order the obs are assimilated in).
-    std::vector<int> obOwnerRank_local(nobs_local, comm.rank());
     std::vector<int> peRecvCount(comm.size());
     std::vector<int> peDispls(comm.size());
     comm.allGather(nobs_local, peRecvCount.begin(), peRecvCount.end());
@@ -202,8 +278,46 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
       peDispls[i] = sum;
       sum += peRecvCount[i];
     }
-    comm.allGatherv(obOwnerRank_local.begin(), obOwnerRank_local.end(), obOwnerRank.begin(),
-                    peRecvCount.data(), peDispls.data());
+    if (!orderByLocation_) {
+      // as read: in task order, then local order (depends on the number of tasks)
+      for (size_t pe = 0; pe < peRecvCount.size(); ++pe) {
+        for (int j = 0; j < peRecvCount[pe]; ++j) obsOrder.emplace_back(pe, j);
+      }
+    } else {
+      // sorted by obs space, variable, location and value: the same order for any number
+      // of tasks (identical observations commute)
+      constexpr int nkey = 6;
+      std::vector<double> keysLocal(nkey * nobs_local);
+      for (int j = 0; j < nobs_local; ++j) {
+        keysLocal[nkey * j] = obsSpaceOf[j];
+        keysLocal[nkey * j + 1] = obsVarOf[j];
+        for (size_t jc = 0; jc < 3; ++jc) keysLocal[nkey * j + 2 + jc] = locations[j][jc];
+        keysLocal[nkey * j + 5] = yo(j);
+      }
+      std::vector<int> keyCounts(comm.size()), keyDispls(comm.size());
+      for (size_t i = 0; i < keyCounts.size(); ++i) {
+        keyCounts[i] = nkey * peRecvCount[i];
+        keyDispls[i] = nkey * peDispls[i];
+      }
+      std::vector<double> keys(nkey * static_cast<size_t>(nobs_global));
+      comm.allGatherv(keysLocal.begin(), keysLocal.end(), keys.begin(),
+                      keyCounts.data(), keyDispls.data());
+      std::vector<size_t> perm(nobs_global);
+      std::iota(perm.begin(), perm.end(), 0);
+      std::stable_sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
+        return std::lexicographical_compare(keys.begin() + nkey * a,
+                                            keys.begin() + nkey * (a + 1),
+                                            keys.begin() + nkey * b,
+                                            keys.begin() + nkey * (b + 1));
+      });
+      for (const size_t g : perm) {
+        // owner: the last task whose displacement is <= g (tasks without observations share
+        // the displacement of the next task, which comes after them)
+        const int pe = std::upper_bound(peDispls.begin(), peDispls.end(),
+                                        static_cast<int>(g)) - peDispls.begin() - 1;
+        obsOrder.emplace_back(pe, static_cast<int>(g) - peDispls[pe]);
+      }
+    }
   }
 
   // grid points of this PE and their locations, computed once (dereferencing a geometry
@@ -216,41 +330,142 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     gridPoints.push_back(*geomItr);
   }
 
-  // one broadcast per observation: prior perturbations, increments and location
   const Eigen::Index nmem = yb.rows();
+  const size_t ntimes = ana_pert.time_size();
+
+  // probit transforms: observations (local) and state (grid point, time, value).
+  // Observation priors become full probit values (or full physical values where there is
+  // no spread); the state holds probit values (or full physical values) until the end.
+  std::vector<qceff::RankHistogramTransform> obsT;
+  std::vector<std::vector<std::vector<qceff::RankHistogramTransform>>> stateT;
+  std::unique_ptr<IncrementSet_> meanInc;
+  if (probit_) {
+    util::Timer timer(classname(), "probitTransforms");
+    obsT.resize(nobs_local);
+    std::vector<double> full(nmem), z(nmem);
+    size_t nactive = 0;
+    for (int j = 0; j < nobs_local; ++j) {
+      const double pmean = yb.col(j).template cast<double>().mean();
+      const double ybar = yo(j) - omb(j);
+      for (Eigen::Index i = 0; i < nmem; ++i) full[i] = ybar + (yb(i, j) - pmean);
+      double bound = 0.0, tol = 0.0;
+      const bool hasBound = this->obsLowerBound(obsSpaceOf[j], bound, tol);
+      if (obsT[j].fit(full.data(), full.size(), hasBound, bound, tol)) {
+        obsT[j].priorProbit(full.data(), full.size(), z.data());
+        ++nactive;
+      } else {
+        z = full;
+      }
+      for (Eigen::Index i = 0; i < nmem; ++i) yb(i, j) = z[i];
+    }
+
+    // ensemble mean (or control) values at the grid points
+    meanInc = std::make_unique<IncrementSet_>(this->geometry_, ana_pert.variables(),
+                                              this->xbmean_);
+    stateT.resize(gridIters.size());
+    size_t nstate = 0, nstateActive = 0;
+    for (size_t ig = 0; ig < gridIters.size(); ++ig) {
+      stateT[ig].resize(ntimes);
+      for (size_t itime = 0; itime < ntimes; ++itime) {
+        Eigen::MatrixXd X, M;
+        ana_pert.packEigen(X, gridIters[ig], itime);
+        meanInc->packEigen(M, gridIters[ig], itime);
+        // variable of each value at this grid point
+        const LocalIncrement gp = ana_pert(itime, 0).getLocal(gridIters[ig]);
+        const std::vector<int> & varlens = gp.getVarLens();
+        std::vector<bool> hasBound(X.rows(), false);
+        std::vector<double> bound(X.rows(), 0.0), tol(X.rows(), 0.0);
+        size_t row = 0;
+        for (size_t jv = 0; jv < varlens.size(); ++jv) {
+          double b = 0.0, t = 0.0;
+          const bool hb = stateLowerBound(gp.getVars()[jv].name(), b, t);
+          for (int jl = 0; jl < varlens[jv] && row < static_cast<size_t>(X.rows()); ++jl) {
+            hasBound[row] = hb;
+            bound[row] = b;
+            tol[row] = t;
+            ++row;
+          }
+        }
+        stateT[ig][itime].resize(X.rows());
+        for (Eigen::Index iv = 0; iv < X.rows(); ++iv) {
+          for (Eigen::Index i = 0; i < nmem; ++i) full[i] = X(iv, i) + M(iv, 0);
+          qceff::RankHistogramTransform & T = stateT[ig][itime][iv];
+          if (T.fit(full.data(), full.size(), hasBound[iv], bound[iv], tol[iv])) {
+            T.priorProbit(full.data(), full.size(), z.data());
+            ++nstateActive;
+          } else {
+            z = full;
+          }
+          for (Eigen::Index i = 0; i < nmem; ++i) X(iv, i) = z[i];
+          ++nstate;
+        }
+        ana_pert.setEigen(X, gridIters[ig], itime);
+      }
+    }
+    size_t counts[4] = {nactive, static_cast<size_t>(nobs_local), nstateActive, nstate};
+    for (size_t & c : counts) comm.allReduceInPlace(c, eckit::mpi::sum());
+    Log::info() << "Probit transforms: " << counts[0] << " of " << counts[1]
+                << " observations, " << counts[2] << " of " << counts[3]
+                << " state values (the others have no prior spread)" << std::endl;
+  }
+
+  // one broadcast per observation: prior (perturbations, or full probit values), increments
+  // and location
   std::vector<double> bcast(2 * nmem + 3);
+  std::vector<bool> assimilated(nobs_local, false);
+  std::vector<double> phys(nmem);
 
   // iterate globally over each observation sequentially
-  Eigen::Index nextLocalObIdx = 0;  // next ob on THIS PE to assimilate when it's our turn
   for (Eigen::Index kk = 0; kk < nobs_global; ++kk)  {
     // determine which PE this should be coming from
-    size_t obSourcePE = obOwnerRank[kk];
-    bool obOwnedByThisPE = obSourcePE == comm.rank();
+    const size_t obSourcePE = obsOrder[kk].first;
+    const bool obOwnedByThisPE = obSourcePE == comm.rank();
+    const int jown = obsOrder[kk].second;
 
     // observation prior ensemble and increments, for the current observation
     // (to be calculated by the owner PE and then broadcast to all PEs)
-    Eigen::VectorXf yb_k(yb.rows());
-    Eigen::VectorXf delta_y_k(yb_k.size());
+    Eigen::VectorXf yb_k(nmem);
+    Eigen::VectorXf delta_y_k(nmem);
     eckit::geometry::Point3 y_location;
 
     // calculate the observation increment (if PE owns this ob)
     if (obOwnedByThisPE) {
-      if (nextLocalObIdx >= omb.size()) {
-        // we shouldn't get here, handle this
-        ABORT("Error on PE running past local obs array");
+      if (jown < 0 || jown >= nobs_local || assimilated[jown]) {
+        ABORT("SequentialEnsembleSolver: wrong local observation index");
       }
 
-      // get all the needed info for this obs (if PE owns this ob)
       // note, sanity check is done to ob error variance to make sure it is a
       // non-zero positive number, just in case.
-      double omb_k = omb(nextLocalObIdx);
-      double oberr_k = std::max(1.0 / invVarR(nextLocalObIdx), 1e-12);
-      yb_k = yb.col(nextLocalObIdx);
-      y_location = locations[nextLocalObIdx];
+      const double oberr_k = std::max(1.0 / invVarR(jown), 1e-12);
+      yb_k = yb.col(jown);
+      y_location = locations[jown];
 
-      // calculate the observation ensemble increments (if PE owns this ob)
-      this->obsEnsembleUpdate(yb_k, yo(nextLocalObIdx), omb_k, oberr_k,
-                              obsSpaceOf[nextLocalObIdx], obsVarOf[nextLocalObIdx], delta_y_k);
+      if (!probit_) {
+        // calculate the observation ensemble increments (if PE owns this ob)
+        this->obsEnsembleUpdate(yb_k, yo(jown), omb(jown), oberr_k,
+                                obsSpaceOf[jown], obsVarOf[jown], delta_y_k);
+      } else {
+        // physical prior members, increments in physical space, then in probit space
+        const qceff::RankHistogramTransform & T = obsT[jown];
+        for (Eigen::Index i = 0; i < nmem; ++i) {
+          phys[i] = T.active() ? T.value(yb_k(i)) : yb_k(i);
+        }
+        const double pmean = std::accumulate(phys.begin(), phys.end(), 0.0) / nmem;
+        Eigen::VectorXf pert(nmem), dy(nmem);
+        for (Eigen::Index i = 0; i < nmem; ++i) pert(i) = phys[i] - pmean;
+        this->obsEnsembleUpdate(pert, yo(jown), yo(jown) - pmean, oberr_k,
+                                obsSpaceOf[jown], obsVarOf[jown], dy);
+        for (Eigen::Index i = 0; i < nmem; ++i) {
+          if (!T.active()) {
+            delta_y_k(i) = dy(i);
+          } else {
+            const double ya = phys[i] + dy(i);
+            delta_y_k(i) = (T.atBound(phys[i]) && T.atBound(ya)) ? 0.0f :
+                           static_cast<float>(T.probit(ya) - yb_k(i));
+          }
+        }
+      }
+      assimilated[jown] = true;
 
       for (Eigen::Index im = 0; im < nmem; ++im) {
         bcast[im] = yb_k(im);
@@ -280,11 +495,9 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     // if there is no spread in the obs ensemble, skip it. otherwise, update the
     // subsequent obs ensembles and state ensemble
     if (yb_k_dev2 > 0.0) {
-      // iterate over all unused observation prior ensembles on this PE, to update them.
-      // skip the current observation (jj == nextLocalObIdx) on the owning PE since it
-      // has already been assimilated and updating it would be wasteful.
-      const Eigen::Index jj_start = nextLocalObIdx + (obOwnedByThisPE ? 1 : 0);
-      for (Eigen::Index jj = jj_start; jj < nobs_local; ++jj) {
+      // iterate over all observation prior ensembles on this PE not assimilated yet
+      for (Eigen::Index jj = 0; jj < nobs_local; ++jj) {
+        if (assimilated[jj]) continue;
         // calculate localization between the two obs
         double localization = this->obsloc().computeLocalization(locations[jj], y_location);
 
@@ -296,14 +509,17 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
           // calculate regression between the two observation ensembles
           double beta = yb_k_dev.dot(yb_j) / yb_k_dev2;
 
-          // update the observation prior ensembles, and omb.
-          // ensure mean of the delta_y_j is zero, since omb is updated separately with the mean
           delta_y_j = localization * beta * delta_y_k;
-          const double delta_mean = delta_y_j.mean();
-          delta_y_j.array() -= delta_mean;
+          if (!probit_) {
+            // update the observation prior ensembles, and omb.
+            // ensure mean of the delta_y_j is zero, since omb is updated separately with
+            // the mean
+            const double delta_mean = delta_y_j.mean();
+            delta_y_j.array() -= delta_mean;
+            omb(jj) -= delta_mean;
+          }
           yb_j += delta_y_j;
           yb.col(jj) = yb_j;
-          omb(jj) -= delta_mean;
         }
       }
 
@@ -316,7 +532,7 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
         if (localization <= 0.0) continue;
 
         // for each time
-        for (size_t itime = 0; itime < ana_pert.time_size(); ++itime) {
+        for (size_t itime = 0; itime < ntimes; ++itime) {
           // get the local state ensemble at this grid point
           // TODO(someone) this pack/set is inefficient, and (at least for QG) is
           // a main source of unnecessary overhead.
@@ -332,12 +548,28 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
         }
       }  // end of state ensemble update
     }
+  }
 
-    // increment the observation index
-    if (obOwnedByThisPE) {
-      ++nextLocalObIdx;
+  // back from probit space: physical values minus the mean (or control)
+  if (probit_) {
+    util::Timer timer(classname(), "inverseProbitTransforms");
+    for (size_t ig = 0; ig < gridIters.size(); ++ig) {
+      for (size_t itime = 0; itime < ntimes; ++itime) {
+        Eigen::MatrixXd Z, M;
+        ana_pert.packEigen(Z, gridIters[ig], itime);
+        meanInc->packEigen(M, gridIters[ig], itime);
+        for (Eigen::Index iv = 0; iv < Z.rows(); ++iv) {
+          const qceff::RankHistogramTransform & T = stateT[ig][itime][iv];
+          for (Eigen::Index i = 0; i < nmem; ++i) {
+            const double x = T.active() ? T.value(Z(iv, i)) : Z(iv, i);
+            Z(iv, i) = x - M(iv, 0);
+          }
+        }
+        ana_pert.setEigen(Z, gridIters[ig], itime);
+      }
     }
   }
+
   this->finalizeUpdate();
 }
 

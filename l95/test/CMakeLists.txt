@@ -131,6 +131,7 @@ list( APPEND l95_test_input
   testinput/pseudomodel_state4d.yaml
   testinput/qceff_gamma.yaml
   testinput/qceff_normal.yaml
+  testinput/qceff_probit.yaml
   testinput/qceff_rhf.yaml
   testinput/sequential_enkf.yaml
   testinput/simplifiedl95_DRGMRESR.yaml
@@ -968,6 +969,13 @@ ecbuild_add_test( TARGET test_l95_qceff_normal
 ecbuild_add_test( TARGET test_l95_qceff_rhf
                   COMMAND l95_letkf.x
                   ARGS testinput/qceff_rhf.yaml
+                  TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
+
+# QCEFF, rank histogram, probit-space regression and observations sorted by location
+# (run only)
+ecbuild_add_test( TARGET test_l95_qceff_probit
+                  COMMAND l95_letkf.x
+                  ARGS testinput/qceff_probit.yaml
                   TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
 
 # QCEFF with a gamma prior (run only)

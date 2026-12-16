@@ -418,3 +418,38 @@ local ensemble DA:
   observation 30 sigma away: differences below 5e-11 of the prior spread. Near-normal ensembles
   give a mean and variance close to the EAKF.
 - Parametric priors stay available (`normal`, `gamma`, `lognormal`); `normal` is the EAKF.
+
+### Probit-space regression (QCEFF Part II) and observation order (2026-12-16)
+
+```yaml
+local ensemble DA:
+  solver: QCEFF                  # or EAKF
+  sequential:
+    observation order: location  # "as read" (default) | "location"
+    probit regression: true      # default false
+    state bounds:                # only with probit regression
+    - variables: [qrain, qsnow, qgraupel]
+      lower bound: 0.0
+```
+
+- Probit regression (Anderson 2023): before the loop, every observation prior ensemble and every
+  state value (grid point, level, variable, time) is mapped to z = Phi^-1(F(x)), F the
+  rank-histogram CDF of its own prior ensemble (`RankHistogramTransform`, the same pieces as
+  the rank histogram prior), with a point mass at the lower bound when one is given (obs: the
+  QCEFF obs space bound; state: `state bounds`). Prior members get the probit of their rank, so
+  ties and members at the bound get distinct values. The state's full values are the
+  ensemble mean (or control, `xbmean`) plus the perturbations.
+- For each observation the physical prior is recovered from its probit values, the
+  increments are computed in physical space (any `obsEnsembleUpdate`), and mapped to probit
+  space with the prior transform of that observation (members at the bound before and after:
+  no increment). The regression onto the other observations and the state is linear in probit
+  space; at the end the state is mapped back and the mean subtracted.
+- Values with no prior spread (e.g. qrain = 0 in all members) are not transformed; their
+  regression is linear and they cannot change (no covariance). Bounded variables stay at or
+  above their bound. When the state is the observed quantity itself, the regression recovers
+  the QCEFF posterior of the observation exactly (checked: 4e-15).
+- Probit values are limited to |z| <= 37 (normal tail probabilities underflow beyond).
+- Memory: one transform per state value (its sorted members), about one more copy of the
+  ensemble.
+- `observation order: location` sorts the observations by obs space, variable, location and
+  value on every task, so the result no longer depends on the number of tasks.
