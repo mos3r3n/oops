@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -369,6 +370,25 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     gridIters.push_back(geomItr);
     gridPoints.push_back(*geomItr);
   }
+  // columns: grid points with the same horizontal location (3D iterators, e.g. MPAS
+  // 'iterator dimension: 3'). The horizontal localization of a column is computed once per
+  // observation, and its points are visited only if it is > 0.
+  struct Column {eckit::geometry::Point3 point; std::vector<size_t> members;};
+  std::vector<Column> columns;
+  {
+    std::map<std::pair<double, double>, size_t> colIndex;
+    for (size_t ig = 0; ig < gridPoints.size(); ++ig) {
+      const std::pair<double, double> key(gridPoints[ig][0], gridPoints[ig][1]);
+      auto it = colIndex.find(key);
+      if (it == colIndex.end()) {
+        it = colIndex.emplace(key, columns.size()).first;
+        columns.push_back({eckit::geometry::Point3(key.first, key.second,
+                                                   std::numeric_limits<double>::quiet_NaN()),
+                           {}});
+      }
+      columns[it->second].members.push_back(ig);
+    }
+  }
 
   const Eigen::Index nmem = yb.rows();
   const size_t ntimes = ana_pert.time_size();
@@ -571,29 +591,38 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
         }
       }
 
-      // state ensemble update
-      for (size_t ig = 0; ig < gridIters.size(); ++ig)  {
-        const GeometryIterator_ & geomItr = gridIters[ig];
-        // calculate localization between this grid point and the observation
-        // location, and skip update if localization <= 0.0
-        double localization = this->obsloc().computeLocalization(gridPoints[ig], y_location,
-                                                                 y_space);
-        if (localization <= 0.0) continue;
+      // state ensemble update, column by column
+      const bool obsHasVertical = !std::isnan(y_location[2]);
+      for (const Column & col : columns) {
+        double hloc = -1.0;   // horizontal localization of the column (NaN third coordinate:
+                              // no vertical part), for columns of more than one point
+        if (col.members.size() > 1) {
+          hloc = this->obsloc().computeLocalization(col.point, y_location, y_space);
+          if (hloc <= 0.0) continue;
+        }
+        for (const size_t ig : col.members) {
+          const GeometryIterator_ & geomItr = gridIters[ig];
+          // calculate localization between this grid point and the observation
+          // location, and skip update if localization <= 0.0
+          const double localization = (hloc >= 0.0 && !obsHasVertical) ? hloc :
+              this->obsloc().computeLocalization(gridPoints[ig], y_location, y_space);
+          if (localization <= 0.0) continue;
 
-        // for each time
-        for (size_t itime = 0; itime < ntimes; ++itime) {
-          // get the local state ensemble at this grid point
-          // TODO(someone) this pack/set is inefficient, and (at least for QG) is
-          // a main source of unnecessary overhead.
-          Eigen::MatrixXd Xa;
-          ana_pert.packEigen(Xa, geomItr, itime);
+          // for each time
+          for (size_t itime = 0; itime < ntimes; ++itime) {
+            // get the local state ensemble at this grid point
+            // TODO(someone) this pack/set is inefficient, and (at least for QG) is
+            // a main source of unnecessary overhead.
+            Eigen::MatrixXd Xa;
+            ana_pert.packEigen(Xa, geomItr, itime);
 
-          // calculate the regression between observation and state ensembles.
-          Eigen::VectorXd beta = (Xa * yb_k_dev.cast<double>()) / yb_k_dev2;
+            // calculate the regression between observation and state ensembles.
+            Eigen::VectorXd beta = (Xa * yb_k_dev.cast<double>()) / yb_k_dev2;
 
-          // update the local state ensemble at this grid point
-          Xa += localization * beta * delta_y_k.transpose().cast<double>();
-          ana_pert.setEigen(Xa, geomItr, itime);
+            // update the local state ensemble at this grid point
+            Xa += localization * beta * delta_y_k.transpose().cast<double>();
+            ana_pert.setEigen(Xa, geomItr, itime);
+          }
         }
       }  // end of state ensemble update
     }

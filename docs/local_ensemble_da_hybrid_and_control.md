@@ -509,3 +509,9 @@ the obs space index, which is broadcast with the observation). Single obs space 
   observations have a vertical coordinate.
 - Observation-to-observation: the localization of the observation being assimilated; with an
   observation of an obs space without vertical localization, only the horizontal part applies.
+
+Speed-up (2026-12-16): with a 3D iterator the grid points are grouped in columns (same
+horizontal location); for each observation the horizontal localization of a column is computed
+once (third coordinate NaN: no vertical part) and its points are visited only if it is > 0
+(exact: the localization is the product of the horizontal and vertical parts). Columns of one
+point (2D iterators, L95, QG) are unchanged.
