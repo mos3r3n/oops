@@ -76,8 +76,8 @@ inline std::vector<Eigen::MatrixXd> meanPreservingRotations(const Eigen::Index N
 
 struct Result {
   int steps = 0;
-  double minNeff = 0.0;       ///< smallest effective sample size of the steps (fraction of N)
-  double unassimilated = 0.0; ///< fraction of the likelihood exponent left (limitLast)
+  double minNeff = 0.0;        ///< smallest effective sample size of the steps (fraction of N)
+  double unassimilated = 0.0;  ///< fraction of the likelihood exponent left (limitLast)
 };
 
 inline Result weights(const Eigen::VectorXd & dy, const Eigen::MatrixXd & Yb,

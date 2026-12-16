@@ -206,6 +206,13 @@ SequentialEnsembleSolver<MODEL, OBS>::SequentialEnsembleSolver(ObsSpaces_ & obsp
       : LocalEnsembleSolver<MODEL, OBS>(obspaces, geometry, config, nens, xbmean, incvars),
         orderByLocation_(false), probit_(false), stateKde_(false), cutoff_(0.0)
 {
+  for (const std::string key : {"hybrid", "scale dependent localization", "lpf"}) {
+    if (config.has("local ensemble DA." + key)) {
+      throw eckit::NotImplemented("`local ensemble DA." + key + "` is not implemented for the "
+                                  "sequential solvers (EAKF, QCEFF): use the deterministic LETKF "
+                                  "or GETKF", Here());
+    }
+  }
   const eckit::LocalConfiguration seq = config.has("local ensemble DA.sequential") ?
       eckit::LocalConfiguration(config, "local ensemble DA.sequential") :
       eckit::LocalConfiguration();
