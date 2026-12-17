@@ -9,6 +9,7 @@
 #define OOPS_ASSIMILATION_SEQUENTIALENSEMBLESOLVER_H_
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -456,8 +457,15 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   }
   // columns: grid points with the same horizontal location (3D iterators, e.g. MPAS
   // 'iterator dimension: 3'). The horizontal localization of a column is computed once per
-  // observation, and its points are visited only if it is > 0.
-  struct Column {eckit::geometry::Point3 point; std::vector<size_t> members;};
+  // observation, and its points are visited only if it is > 0. The points of a column are
+  // sorted by their vertical coordinate (z, when all are finite: sorted), so that the vertical
+  // localization of an observation is evaluated only from its level outward, until it is 0.
+  struct Column {
+    eckit::geometry::Point3 point;
+    std::vector<size_t> members;
+    std::vector<double> z;
+    bool sorted = false;
+  };
   std::vector<Column> columns;
   {
     std::map<std::pair<double, double>, size_t> colIndex;
@@ -471,6 +479,16 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
                            {}});
       }
       columns[it->second].members.push_back(ig);
+    }
+    for (Column & col : columns) {
+      col.sorted = col.members.size() > 1;
+      for (const size_t ig : col.members) {
+        if (!std::isfinite(gridPoints[ig][2])) col.sorted = false;
+      }
+      if (!col.sorted) continue;
+      std::stable_sort(col.members.begin(), col.members.end(), [&](size_t a, size_t b) {
+        return gridPoints[a][2] < gridPoints[b][2];});
+      for (const size_t ig : col.members) col.z.push_back(gridPoints[ig][2]);
     }
   }
 
@@ -621,6 +639,23 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   std::vector<bool> assimilated(nobs_local, false);
   std::vector<double> phys(nmem);
 
+  // diagnostics: time computing (not waiting for the broadcast) on this task, localization
+  // evaluations at grid points, and points skipped by the vertical pruning
+  double busy = 0.0;
+  size_t nvert = 0, nupdated = 0;
+  // the state update of one grid point by the current observation
+  auto updatePoint = [&](const size_t ig, const double localization,
+                         const Eigen::VectorXf & ybDev, const double ybDev2,
+                         const Eigen::VectorXf & dy) {
+    for (size_t itime = 0; itime < ntimes; ++itime) {
+      Eigen::MatrixXd & Xa = Xc[ig][itime];
+      // regression between observation and state ensembles
+      const Eigen::VectorXd beta = (Xa * ybDev.template cast<double>()) / ybDev2;
+      Xa.noalias() += localization * beta * dy.transpose().template cast<double>();
+    }
+    ++nupdated;
+  };
+
   // iterate globally over each observation sequentially
   for (Eigen::Index kk = 0; kk < nobs_global; ++kk)  {
     // determine which PE this should be coming from
@@ -695,6 +730,7 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
       y_space = static_cast<size_t>(bcast[2 * nmem + 3]);
     }
 
+    const auto tStart = std::chrono::steady_clock::now();
     // compute deviations for observation ensemble, and squared norm, for use later.
     // Explicit recentering is required: yb_k is not guaranteed to have zero mean at
     // this point (verified empirically — omitting the subtraction changes analysis
@@ -743,6 +779,22 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
 
       // state ensemble update, column by column
       const bool obsHasVertical = !std::isnan(y_location[2]);
+      // vertical pruning: the localization is the horizontal factor of the column times the
+      // vertical factor, the latter being the localization at the observation's horizontal
+      // position (horizontal factor 1 at distance 0 is checked); the vertical factor does not
+      // increase away from the observation's level, so each sorted column is scanned from
+      // that level up and down until it is 0
+      const bool pruneVertical = obsHasVertical &&
+          this->obsloc().computeLocalization(
+            eckit::geometry::Point3(y_location[0], y_location[1],
+                                    std::numeric_limits<double>::quiet_NaN()),
+            y_location, y_space) == 1.0;
+      auto verticalFactor = [&](const size_t ig) {
+        ++nvert;
+        return this->obsloc().computeLocalization(
+                 eckit::geometry::Point3(y_location[0], y_location[1], gridPoints[ig][2]),
+                 y_location, y_space);
+      };
       size_t cfirst, clast;
       band(colLat, y_location[1], cfirst, clast);
       for (size_t ic = cfirst; ic < clast; ++ic) {
@@ -754,26 +806,51 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
           hloc = this->obsloc().computeLocalization(col.point, y_location, y_space);
           if (hloc <= 0.0) continue;
         }
+        if (pruneVertical && col.sorted) {
+          const size_t nz = col.members.size();
+          const size_t k0 = std::lower_bound(col.z.begin(), col.z.end(), y_location[2]) -
+                            col.z.begin();
+          for (size_t k = k0; k < nz; ++k) {          // at and above the observation
+            const double v = verticalFactor(col.members[k]);
+            if (v <= 0.0) break;
+            updatePoint(col.members[k], hloc * v, yb_k_dev, yb_k_dev2, delta_y_k);
+          }
+          for (size_t k = k0; k-- > 0;) {             // below
+            const double v = verticalFactor(col.members[k]);
+            if (v <= 0.0) break;
+            updatePoint(col.members[k], hloc * v, yb_k_dev, yb_k_dev2, delta_y_k);
+          }
+          continue;
+        }
         for (const size_t ig : col.members) {
           // calculate localization between this grid point and the observation
           // location, and skip update if localization <= 0.0
-          const double localization = (hloc >= 0.0 && !obsHasVertical) ? hloc :
-              this->obsloc().computeLocalization(gridPoints[ig], y_location, y_space);
-          if (localization <= 0.0) continue;
-
-          // for each time: the local state ensemble at this grid point (in memory)
-          for (size_t itime = 0; itime < ntimes; ++itime) {
-            Eigen::MatrixXd & Xa = Xc[ig][itime];
-
-            // calculate the regression between observation and state ensembles.
-            const Eigen::VectorXd beta = (Xa * yb_k_dev.cast<double>()) / yb_k_dev2;
-
-            // update the local state ensemble at this grid point
-            Xa.noalias() += localization * beta * delta_y_k.transpose().cast<double>();
+          double localization = hloc;
+          if (hloc < 0.0 || obsHasVertical) {
+            ++nvert;
+            localization = this->obsloc().computeLocalization(gridPoints[ig], y_location,
+                                                              y_space);
           }
+          if (localization <= 0.0) continue;
+          updatePoint(ig, localization, yb_k_dev, yb_k_dev2, delta_y_k);
         }
       }  // end of state ensemble update
     }
+    busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+  }
+  {
+    // load balance of the observation loop: compute time per task (the rest is waiting)
+    double bmax = busy, bsum = busy;
+    comm.allReduceInPlace(bmax, eckit::mpi::max());
+    comm.allReduceInPlace(bsum, eckit::mpi::sum());
+    size_t counts[2] = {nvert, nupdated};
+    for (size_t & c : counts) comm.allReduceInPlace(c, eckit::mpi::sum());
+    const double bmean = bsum / comm.size();
+    Log::info() << "Sequential ensemble DA: observation loop compute time per task: max "
+                << bmax << " s, mean " << bmean << " s (load imbalance max/mean "
+                << (bmean > 0.0 ? bmax / bmean : 0.0) << "); " << counts[0]
+                << " localizations at grid points, " << counts[1] << " grid point updates"
+                << std::endl;
   }
 
   // back from probit space (physical values minus the mean, or control), posterior
