@@ -16,7 +16,7 @@
 #include "eckit/exception/Exceptions.h"
 
 #include "oops/assimilation/EAKFSolver.h"
-#include "oops/assimilation/QuantileConservingUpdate.h"
+#include "oops/generic/qceff/QuantileConservingUpdate.h"
 #include "oops/assimilation/SequentialEnsembleSolver.h"
 #include "oops/util/Logger.h"
 

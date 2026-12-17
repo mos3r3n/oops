@@ -31,7 +31,7 @@
 
 #include "oops/assimilation/ETKFLinearAlgebra.h"
 #include "oops/assimilation/LocalEnsembleSolver.h"
-#include "oops/assimilation/QuantileConservingUpdate.h"
+#include "oops/generic/qceff/QuantileConservingUpdate.h"
 
 #include "oops/util/abor1_cpp.h"
 #include "oops/util/Logger.h"

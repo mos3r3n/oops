@@ -13,6 +13,9 @@ endfunction(CREATE_SYMLINK)
 list(
   APPEND oops_src_files
   oops/assimilation/AugmentedLocalEnsembleSolver.h
+  oops/assimilation/augmented/Hybrid.h
+  oops/assimilation/augmented/ParticleFilter.h
+  oops/assimilation/augmented/ScaleDependentLocalization.h
   oops/assimilation/BMatrix.h
   oops/assimilation/CMatrix.h
   oops/assimilation/ControlIncrement.h
@@ -78,7 +81,7 @@ list(
   oops/assimilation/LocalEnsembleSolver.h
   oops/assimilation/LocalObservations.h
   oops/assimilation/LPFSolver.h
-  oops/assimilation/LPFWeights.h
+  oops/assimilation/LPFOptions.h
   oops/assimilation/Minimizer.h
   oops/assimilation/MinimizerUtils.cc
   oops/assimilation/MinimizerUtils.h
@@ -93,7 +96,6 @@ list(
   oops/assimilation/PrimalMinimizer.h
   oops/assimilation/QCEFFSolver.h
   oops/assimilation/QNewtonLMP.h
-  oops/assimilation/QuantileConservingUpdate.h
   oops/assimilation/RinvHMatrix.h
   oops/assimilation/RinvMatrix.h
   oops/assimilation/rotmat.h
@@ -273,6 +275,12 @@ list(
   oops/generic/SimpleLinearModel.h
   oops/generic/SimpleLinearModelMultiresolution.h
   oops/generic/SimpleLinearModelResidualForm.h
+  oops/generic/ParticleFilterTransform.h
+  oops/generic/qceff/Common.h
+  oops/generic/qceff/Kde.h
+  oops/generic/qceff/ProbitTransform.h
+  oops/generic/qceff/QuantileConservingUpdate.h
+  oops/generic/qceff/RankHistogram.h
   oops/generic/soar.h
   oops/generic/soar.cc
   oops/generic/UnstructuredInterpolator.h

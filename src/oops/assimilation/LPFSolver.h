@@ -20,7 +20,7 @@
 #include "oops/assimilation/ETKFLinearAlgebra.h"
 #include "oops/assimilation/LETKFSolver.h"
 #include "oops/assimilation/LocalObservations.h"
-#include "oops/assimilation/LPFWeights.h"
+#include "oops/assimilation/LPFOptions.h"
 #include "oops/util/Logger.h"
 #include "oops/util/Timer.h"
 
