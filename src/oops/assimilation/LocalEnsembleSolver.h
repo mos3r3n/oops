@@ -24,6 +24,7 @@
 #include "eckit/config/LocalConfiguration.h"
 #include "eckit/exception/Exceptions.h"
 #include "eckit/mpi/Comm.h"
+#include "oops/assimilation/LocalEnsembleDAConfig.h"
 #include "oops/assimilation/LocalObservations.h"
 #include "oops/assimilation/SubensembleSplitter.h"
 #include "oops/base/Departures.h"
@@ -352,6 +353,10 @@ LocalEnsembleSolver<MODEL, OBS>::LocalEnsembleSolver(ObsSpaces_ & obspaces,
     obsconf_(config, "observations"),
     observersconf_(obsconf_, "observers"),
     nsubens_(1) {
+  // keys and combination of methods checked in one place, and the method logged
+  localens::checkConfiguration(config);
+  Log::info() << localens::summary(config);
+
   // initialize and print options
 
   useLinearObserver_ = config.getBool("local ensemble DA.use linear observer", false);
