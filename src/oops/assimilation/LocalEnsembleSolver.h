@@ -110,7 +110,9 @@ class LocalEnsembleSolver {
                                                                               observersconf_);
     if (!enkfbc_->active()) return;
     ASSERT(R_ && invVarR_ && Yb_);
-    enkfbc_->update(omb_, *Yb_, *invVarR_, *R_, geometry_.getComm());
+    typename EnKFBiasCorrection<MODEL, OBS>::ObsCovarianceParts parts;
+    obsBackgroundCovariance(parts);
+    enkfbc_->update(omb_, parts, *invVarR_, *R_, geometry_.getComm());
     posteriorObsAux_ = enkfbc_->posterior();
   }
   /// The bias with the posterior coefficients (null without EnKF bias correction)
@@ -156,6 +158,16 @@ class LocalEnsembleSolver {
   /// perturbation of the solver other than Yb_ (e.g. modulated or static columns), after the
   /// mask has been rebuilt (computeControlInnovations). Default: nothing.
   virtual void maskWithSolverPerturbations() {}
+
+  /// Background covariance of the observation priors as the update uses it, for the EnKF bias
+  /// correction: the members' perturbations with the prior multiplicative inflation (the hybrid
+  /// solvers weight them and add the static part)
+  virtual void obsBackgroundCovariance(
+      typename EnKFBiasCorrection<MODEL, OBS>::ObsCovarianceParts & parts) {
+    ASSERT(Yb_ && Yb_->size() > 1);
+    parts.clear();
+    parts.emplace_back(Yb_.get(), inflopt_.getDouble("mult", 1.0) / (Yb_->size() - 1.0));
+  }
 
   virtual void prepareUpdate() {
     if (hybridRequested_) {

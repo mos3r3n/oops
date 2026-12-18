@@ -64,6 +64,14 @@ bool patchObs(const T &, std::vector<bool> &, std::false_type) {return false;}
 ///   db = [Bb^-1 + P^T Rs^-1 P]^-1 P^T Rs^-1 d,  Rs = R + H Bx H^T
 /// so that the EnKF updates the state as usual with the observation errors inflated (Rt), and
 /// the coefficients separately (both from the prior innovations d, with the prior bias).
+/// Equivalently (exactly, for linear H): the posterior mean of x is K_R (d - P db), the EnKF
+/// with the original R on the innovations corrected with the posterior coefficients, and the
+/// posterior covariance of x is that of this update plus K_R P Pb^a P^T K_R^T, with
+/// Pb^a = [Bb^-1 + P^T Rs^-1 P]^-1. "state update": "corrected innovations" (default): d - P db
+/// with R, the exact posterior mean (the covariance lacks the small K P Pb^a P^T K^T);
+/// "corrected innovations, inflated errors": also R + diag(P Pb^a P^T), for the covariance (the
+/// mean is then no longer exact); "inflated errors": d with R + diag(P Bb P^T), the diagonal of
+/// Rt (least accurate: a linear test gave mean errors of 0, 3 and 21 % in this order).
 ///
 /// Set per observer in its "obs bias" (ufo):
 /// \code{.yaml}
@@ -72,16 +80,19 @@ bool patchObs(const T &, std::vector<bool> &, std::false_type) {return false;}
 ///     output file: ...                # posterior coefficients (written here)
 ///     enkf bc:
 ///       predictors: [...]             # predictors with coefficients updated by the EnKF
-///       obs error inflation: diagonal # diagonal: R + diag(P Bb P^T); none
+///       state update: corrected innovations   # or "corrected innovations, inflated
+///                                             # errors", or "inflated errors"
 ///       update covariance: diagonal   # Rs: R + diag(H Bx H^T) (diagonal), or the ensemble
 ///                                     # H Bx H^T exactly by the Woodbury identity (ensemble)
 ///     covariance: {...}               # Bb (as VarBC): prior variances, inflation, freezing of
 ///                                     # the channels with few observations; output file: the
 ///                                     # analysis variances for the next cycle
 /// \endcode
-/// P are the predictors of the prior H(x) (saved by ufo as EnKFBCPredictor<k>), H Bx H^T the
-/// ensemble covariance of the observation priors (Yb), R the observation error variances of the
-/// assimilated observations. The coefficient update is global (all tasks, each observation
+/// P are the predictors of the control member's H(x), or of the background mean state's (saved
+/// by ufo as EnKFBCPredictor<k>, kept by keepPredictors), H Bx H^T the background covariance of
+/// the observation priors as the update uses it (the members' with the prior multiplicative
+/// inflation, plus the static part with the hybrid weights), R the observation error variances
+/// of the assimilated observations. The coefficient update is global (all tasks, each observation
 /// counted once); Bb is diagonal (ufo ObsBiasCovariance) and coefficients with zero variance
 /// (frozen, not bias corrected) are not updated. Records ("bc by record") are not supported.
 template <typename MODEL, typename OBS>
@@ -109,15 +120,20 @@ class EnKFBiasCorrection {
       sp.jj = jj;
       sp.biasConf = eckit::LocalConfiguration(obsconfs[jj], "obs bias");
       const eckit::LocalConfiguration bc(sp.biasConf, "enkf bc");
-      sp.inflation = bc.getString("obs error inflation", "diagonal");
+      const std::string su = bc.getString("state update", "corrected innovations");
+      if (su == "corrected innovations") {
+        sp.inflation = "none";
+      } else if (su == "corrected innovations, inflated errors") {
+        sp.inflation = "posterior";
+      } else if (su == "inflated errors") {
+        sp.inflation = "prior";
+      } else {
+        throw eckit::BadValue("obs bias.enkf bc.state update: 'corrected innovations', "
+                              "'corrected innovations, inflated errors' or 'inflated errors'",
+                              Here());
+      }
+      sp.stateUpdate = su;
       sp.update = bc.getString("update covariance", "diagonal");
-      if (sp.inflation == "low rank") {
-        throw eckit::NotImplemented("obs bias.enkf bc.obs error inflation: low rank is not "
-                                    "implemented yet; use diagonal or none", Here());
-      }
-      if (sp.inflation != "diagonal" && sp.inflation != "none") {
-        throw eckit::BadValue("obs bias.enkf bc.obs error inflation: diagonal or none", Here());
-      }
       if (sp.update != "diagonal" && sp.update != "ensemble") {
         throw eckit::BadValue("obs bias.enkf bc.update covariance: diagonal or ensemble",
                               Here());
@@ -148,13 +164,17 @@ class EnKFBiasCorrection {
     source_ = source;
   }
 
+  /// Background covariance of the observation priors: sum over parts of scale * Y^T Y, Y the
+  /// perturbations of a part (members x observations)
+  typedef std::vector<std::pair<const DeparturesEnsemble_ *, double>> ObsCovarianceParts;
+
   /// After the prior H(x) (and the control innovations), before the update: the coefficient
   /// update db (written to each "obs bias.output file", analysis variances to
-  /// "covariance.output file") and the inflation of the observation errors of the
-  /// bias-corrected obs spaces in \p invVarR and \p R. \p omb: innovations with the prior bias,
-  /// \p Yb: ensemble perturbations of the observation priors, \p comm: the tasks sharing the
-  /// observations (the geometry's).
-  void update(const Departures_ & omb, const DeparturesEnsemble_ & Yb, Departures_ & invVarR,
+  /// "covariance.output file"), then for the update the innovations \p omb corrected with the
+  /// posterior coefficients and/or the observation errors (\p invVarR and \p R) inflated, as
+  /// "state update" says. \p omb: innovations with the prior bias, \p HBH: background
+  /// covariance of the observation priors, \p comm: the tasks sharing the observations.
+  void update(Departures_ & omb, const ObsCovarianceParts & HBH, Departures_ & invVarR,
               ObsErrors_ & R, const eckit::mpi::Comm & comm) {
     util::Timer timer(classname(), "update");
     const double miss = util::missingValue<double>();
@@ -162,8 +182,9 @@ class EnKFBiasCorrection {
     posterior_ = std::make_shared<ObsAux_>(*prior, true);
     eckit::LocalConfiguration iter;
     iter.set("iteration", 0);   // ufo ObsBiasCovariance::linearize: getInt("iteration")
-    const Eigen::MatrixXf & Y = Yb.data();
-    const Eigen::Index nm = Y.rows();
+    ASSERT(!HBH.empty());
+    Eigen::Index nm = 0;   // rank of the background covariance in observation space
+    for (const auto & part : HBH) nm += part.first->data().rows();
 
     for (const Space & sp : spaces_) {
       const size_t jj = sp.jj;
@@ -216,7 +237,16 @@ class EnKFBiasCorrection {
                                   enkfbc_detail::HasPatchObs<typename OBS::ObsSpace>{})) {
         ASSERT(patch.size() == nobs / nvars);
       }
-      const size_t off = Yb.serialOffset(jj);
+      // the observation's background perturbations (all parts, scaled): HBH^T = y y^T
+      auto backgroundColumn = [&](const size_t i, Eigen::VectorXd & y) {
+        Eigen::Index r = 0;
+        for (const auto & part : HBH) {
+          const Eigen::MatrixXf & Yp = part.first->data();
+          y.segment(r, Yp.rows()) = std::sqrt(part.second) *
+              Yp.col(part.first->serialOffset(jj) + i).template cast<double>();
+          r += Yp.rows();
+        }
+      };
 
       // P^T Rs^-1 P and P^T Rs^-1 d (Rs diagonal), or their parts for the Woodbury identity
       Eigen::MatrixXd Q = Eigen::MatrixXd::Zero(ncoef, ncoef);   // P^T R^-1 P (or Rs)
@@ -236,7 +266,7 @@ class EnKFBiasCorrection {
         }
         if (!ok) continue;
         const size_t k0 = (i % nvars) * npred;   // coefficients of this variable (channel)
-        y = Y.col(off + i).template cast<double>() / std::sqrt(static_cast<double>(nm - 1));
+        backgroundColumn(i, y);
         double w = iv[i];   // R^-1 (Woodbury) or Rs^-1 (diagonal)
         if (!woodbury) w = 1.0 / (1.0 / iv[i] + y.squaredNorm());
         Q.block(k0, k0, npred, npred) += w * pk * pk.transpose();
@@ -273,6 +303,7 @@ class EnKFBiasCorrection {
         if (sig2(k) > 0.0) act.push_back(static_cast<Eigen::Index>(k));
       }
       Eigen::VectorXd db = Eigen::VectorXd::Zero(ncoef);
+      Eigen::MatrixXd Pa = Eigen::MatrixXd::Zero(ncoef, ncoef);   // Pb^a (active coefficients)
       if (!act.empty() && nused > 0) {
         const Eigen::Index na = static_cast<Eigen::Index>(act.size());
         Eigen::MatrixXd A(na, na);
@@ -282,8 +313,13 @@ class EnKFBiasCorrection {
           for (Eigen::Index a2 = 0; a2 < na; ++a2) A(a, a2) = Q(act[a], act[a2]);
           A(a, a) += 1.0 / sig2(act[a]);
         }
-        const Eigen::VectorXd x = A.ldlt().solve(b);
-        for (Eigen::Index a = 0; a < na; ++a) db(act[a]) = x(a);
+        const Eigen::LDLT<Eigen::MatrixXd> Af(A);
+        const Eigen::VectorXd x = Af.solve(b);
+        const Eigen::MatrixXd Ai = Af.solve(Eigen::MatrixXd::Identity(na, na));
+        for (Eigen::Index a = 0; a < na; ++a) {
+          db(act[a]) = x(a);
+          for (Eigen::Index a2 = 0; a2 < na; ++a2) Pa(act[a], act[a2]) = Ai(a, a2);
+        }
       }
       if (!db.allFinite()) {
         throw eckit::BadValue("enkf bc: non-finite coefficient update for " + name, Here());
@@ -298,47 +334,73 @@ class EnKFBiasCorrection {
       (*posterior_)[jj].write(sp.biasConf);
       cov.write(sp.biasConf);
 
-      // observation errors of the EnKF update: R + diag(P Bb P^T)
-      double maxRatio = 1.0;
-      if (sp.inflation == "diagonal") {
-        ObsVector_ err(R[jj].obserrors());
-        std::vector<double> ev;
-        err.serialize(ev);
-        ASSERT(ev.size() == nobs);
-        for (size_t i = 0; i < nobs; ++i) {
-          double add = 0.0;
-          const size_t k0 = (i % nvars) * npred;
-          for (size_t jp = 0; jp < npred; ++jp) {
-            if (pred[jp][i] != miss && std::isfinite(pred[jp][i])) {
-              add += pred[jp][i] * pred[jp][i] * sig2(k0 + jp);
-            }
-          }
-          if (add <= 0.0) continue;
-          if (iv[i] != miss && iv[i] > 0.0) {
-            const double r = 1.0 / iv[i];
-            iv[i] = 1.0 / (r + add);
-            maxRatio = std::max(maxRatio, std::sqrt((r + add) / r));
-          }
-          if (ev[i] != miss && ev[i] > 0.0) ev[i] = std::sqrt(ev[i] * ev[i] + add);
+      // innovations and observation errors of the EnKF update
+      //   corrected innovations (none): d - P db and R; ..., inflated errors (posterior):
+      //   d - P db and R + diag(P Pb^a P^T); inflated errors (prior): d and R + diag(P Bb P^T)
+      const bool correct = (sp.inflation != "prior");
+      const bool inflate = (sp.inflation != "none");
+      double maxRatio = 1.0, sumCorr = 0.0;
+      size_t ncorr = 0;
+      ObsVector_ err(R[jj].obserrors());
+      std::vector<double> ev;
+      err.serialize(ev);
+      ASSERT(ev.size() == nobs);
+      for (size_t i = 0; i < nobs; ++i) {
+        const size_t k0 = (i % nvars) * npred;
+        bool ok = true;
+        for (size_t jp = 0; jp < npred; ++jp) {
+          pk(jp) = pred[jp][i];
+          if (pred[jp][i] == miss || !std::isfinite(pred[jp][i])) ok = false;
         }
-        size_t k = 0;
-        invVarR[jj].deserialize(iv, k);
-        k = 0;
-        err.deserialize(ev, k);
-        R[jj].update(err);
-        comm.allReduceInPlace(maxRatio, eckit::mpi::max());
+        if (!ok) continue;
+        if (correct && d[i] != miss) {
+          const double corr = pk.dot(db.segment(k0, npred));
+          d[i] -= corr;
+          if (patch[i / nvars] && iv[i] != miss) {
+            sumCorr += std::abs(corr);
+            ++ncorr;
+          }
+        }
+        if (!inflate) continue;
+        double add = 0.0;
+        if (sp.inflation == "posterior") {
+          add = pk.dot(Pa.block(k0, k0, npred, npred) * pk);
+        } else {
+          for (size_t jp = 0; jp < npred; ++jp) add += pk(jp) * pk(jp) * sig2(k0 + jp);
+        }
+        if (!(add > 0.0)) continue;
+        if (iv[i] != miss && iv[i] > 0.0) {
+          const double r = 1.0 / iv[i];
+          iv[i] = 1.0 / (r + add);
+          maxRatio = std::max(maxRatio, std::sqrt((r + add) / r));
+        }
+        if (ev[i] != miss && ev[i] > 0.0) ev[i] = std::sqrt(ev[i] * ev[i] + add);
       }
+      size_t kd = 0;
+      if (correct) omb[jj].deserialize(d, kd);
+      if (inflate) {
+        kd = 0;
+        invVarR[jj].deserialize(iv, kd);
+        kd = 0;
+        err.deserialize(ev, kd);
+        R[jj].update(err);
+      }
+      comm.allReduceInPlace(maxRatio, eckit::mpi::max());
+      comm.allReduceInPlace(sumCorr, eckit::mpi::sum());
+      comm.allReduceInPlace(ncorr, eckit::mpi::sum());
 
       Log::info() << "EnKF bias correction, " << name << ": predictors of the "
                   << (source_.empty() ? std::string("last H(x) (H(x) read from disk)") : source_)
                   << ", " << nused << " observations, "
                   << act.size() << " of " << ncoef << " coefficients updated (rms increment "
                   << (act.empty() ? 0.0 : db.norm() / std::sqrt(static_cast<double>(act.size())))
-                  << ", update covariance " << sp.update << "), obs error inflation "
-                  << sp.inflation;
-      if (sp.inflation == "diagonal") {
-        Log::info() << " (largest error ratio " << maxRatio << ")";
+                  << ", update covariance " << sp.update << "); state update: "
+                  << sp.stateUpdate;
+      if (correct) {
+        Log::info() << ", innovations corrected by " << (ncorr > 0 ? sumCorr / ncorr : 0.0)
+                    << " on average (absolute)";
       }
+      if (inflate) Log::info() << ", largest error ratio " << maxRatio;
       Log::info() << std::endl;
     }
   }
@@ -359,7 +421,8 @@ class EnKFBiasCorrection {
   struct Space {
     size_t jj = 0;
     eckit::LocalConfiguration biasConf;
-    std::string inflation;
+    std::string inflation;     ///< "none", "posterior" (Pb^a) or "prior" (Bb)
+    std::string stateUpdate;   ///< as configured
     std::string update;
   };
   const ObsSpaces_ & obspaces_;

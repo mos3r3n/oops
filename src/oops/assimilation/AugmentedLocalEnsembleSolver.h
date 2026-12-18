@@ -166,6 +166,10 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
 
   /// Hybrid only: estimate f_s and alpha and size the weights (no-op otherwise)
   void prepareUpdate() override;
+  /// EnKF bias correction: alpha m H P_e H^T + (1-alpha) f_s H B_s H^T (the hybrid coefficients
+  /// are estimated here, before the bias correction, instead of in prepareUpdate)
+  void obsBackgroundCovariance(
+      typename EnKFBiasCorrection<MODEL, OBS>::ObsCovarianceParts & parts) override;
 
   /// Also check the column (modulated, static and band) H(x) perturbations for non-finite values
   void checkObsSpaceFinite() const override {
@@ -293,6 +297,7 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   double hybScaling_ = 1.0;                   ///< f_s: scaling of the static covariance
   double colScaleDyn_ = 1.0;                  ///< sqrt(alpha)
   double colScaleStatic_ = 0.0;               ///< sqrt((1-alpha) f_s (k-1)/(N_s-1))
+  bool hybridCoefficientsDone_ = false;       ///< alpha, f_s estimated (EnKF bias correction)
   bool pertUpdateHybrid_ = false;             ///< members updated with the hybrid gain
   std::string staticLocMethod_;               ///< "", "Z" or "R": own obs loc. for static part
   std::unique_ptr<ObsLocalizations_> staticObsloc_;  ///< "static obs localizations"
@@ -577,7 +582,8 @@ template <typename MODEL, typename OBS>
 void AugmentedLocalEnsembleSolver<MODEL, OBS>::prepareUpdate() {
   if (!hybrid_ || !HXs_) return;
   util::Timer timer(classname(), "prepareUpdate");
-  computeHybridCoefficients();
+  if (!hybridCoefficientsDone_) computeHybridCoefficients();
+  hybridCoefficientsDone_ = true;
   // The augmented H(Z) = [sqrt(alpha infl) H(Z_e), sqrt((1-alpha) f_s (k-1)/(N_s-1)) H(X_s)] is
   // formed locally at each grid point (no global copy of the obs-space ensemble).
   wa_.resize(nanal_ + nstaticCols_);
@@ -585,6 +591,29 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::prepareUpdate() {
   Log::info() << "Hybrid: members updated with the "
               << (pertUpdateHybrid_ ? "hybrid" : "ensemble-only") << " gain" << std::endl;
   hybridActive_ = true;
+}
+
+// -----------------------------------------------------------------------------
+template <typename MODEL, typename OBS>
+void AugmentedLocalEnsembleSolver<MODEL, OBS>::obsBackgroundCovariance(
+    typename EnKFBiasCorrection<MODEL, OBS>::ObsCovarianceParts & parts) {
+  LocalEnsembleSolver<MODEL, OBS>::obsBackgroundCovariance(parts);   // members, with mult
+  if (!hybrid_ || !HXs_) return;
+  // alpha and f_s from the prior innovations, as without bias correction; prepareUpdate keeps them
+  if (!hybridCoefficientsDone_) computeHybridCoefficients();
+  hybridCoefficientsDone_ = true;
+  parts[0].second *= hybWeight_;
+  const DeparturesEnsemble_ * hs = HXsRaw_ ? HXsRaw_.get() :
+                                   (modulateStatic_ ? nullptr : HXs_.get());
+  if (hs && nstatic_ > 1 && hybWeight_ < 1.0) {
+    parts.emplace_back(hs, (1.0 - hybWeight_) * hybScaling_ / (nstatic_ - 1.0));
+  } else if (!hs) {
+    Log::warning() << "EnKF bias correction: the static part of the hybrid covariance is not "
+                   << "included (only modulated static columns are available)" << std::endl;
+  }
+  Log::info() << "EnKF bias correction: background covariance alpha " << hybWeight_
+              << " x members" << (parts.size() > 1 ? " + static part, scaling " +
+                                  std::to_string(hybScaling_) : std::string("")) << std::endl;
 }
 
 // -----------------------------------------------------------------------------
