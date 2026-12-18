@@ -238,6 +238,10 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
     Log::info() << "Beginning core local solver..." << std::endl;
     util::printRunStats("LocalEnsembleDA before solver", true);
 
+    // EnKF bias correction (observers with "obs bias.enkf bc"): coefficient update and the
+    // inflation of their observation errors, before the update
+    solver->enkfBiasCorrection();
+
     solver->measurementUpdate(bkg_pert, ana_pert);
 
     // wait all tasks to finish their solution, so the timing for functions below reports
@@ -404,6 +408,8 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
       std::unique_ptr<LocalSolver_> posteriorSolver =
          LocalEnsembleSolverFactory<MODEL, OBS>::create(obsdb, *geometry, fullConfig,
                                                         nens, ana_mean, incvars);
+      // with the posterior bias coefficients (EnKF bias correction), if any
+      posteriorSolver->setObsAux(solver->posteriorObsAux());
       Observations_ ya_mean = posteriorSolver->computeHofX(ens_xx, 1, false);
       Log::test() << "H(x) ensemble analysis mean: " << std::endl << ya_mean << std::endl;
 

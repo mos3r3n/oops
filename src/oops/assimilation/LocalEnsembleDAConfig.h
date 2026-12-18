@@ -225,6 +225,19 @@ inline std::string summary(const eckit::Configuration & config) {
   os << "  inflation     : mult " << infl.getDouble("mult", 1.0) << ", rtps "
      << infl.getDouble("rtps", 0.0) << ", rtpp " << infl.getDouble("rtpp", 0.0) << std::endl;
 
+  // EnKF bias correction: observers with "obs bias.enkf bc"
+  if (config.has("observations.observers")) {
+    std::vector<std::string> bc;
+    for (const eckit::LocalConfiguration & ob :
+         config.getSubConfigurations("observations.observers")) {
+      if (ob.has("obs bias.enkf bc")) bc.push_back(ob.getString("obs space.name", "?"));
+    }
+    os << "  EnKF bias c.  : ";
+    if (bc.empty()) os << "off";
+    for (size_t k = 0; k < bc.size(); ++k) os << (k ? ", " : "") << bc[k];
+    os << std::endl;
+  }
+
   if (sequential) {
     const eckit::LocalConfiguration seq = led.has("sequential") ?
         eckit::LocalConfiguration(led, "sequential") : eckit::LocalConfiguration();

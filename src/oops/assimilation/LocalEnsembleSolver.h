@@ -24,6 +24,7 @@
 #include "eckit/config/LocalConfiguration.h"
 #include "eckit/exception/Exceptions.h"
 #include "eckit/mpi/Comm.h"
+#include "oops/assimilation/EnKFBiasCorrection.h"
 #include "oops/assimilation/LocalEnsembleDAConfig.h"
 #include "oops/assimilation/LocalObservations.h"
 #include "oops/assimilation/SubensembleSplitter.h"
@@ -99,6 +100,23 @@ class LocalEnsembleSolver {
                       const eckit::Configuration & config, size_t nens, const StateSet_ & xbmean,
                       const Variables & incvars);
   virtual ~LocalEnsembleSolver() = default;
+
+  /// EnKF bias correction of the observers with "obs bias.enkf bc" (EnKFBiasCorrection): the
+  /// coefficient update (written to their "obs bias.output file") and the inflation of their
+  /// observation errors for the update. After computeHofX (and computeControlInnovations) of
+  /// iteration 0, before measurementUpdate; does nothing without "enkf bc".
+  void enkfBiasCorrection() {
+    EnKFBiasCorrection<MODEL, OBS> bc(obspaces_, observersconf_);
+    if (!bc.active()) return;
+    ASSERT(R_ && invVarR_ && Yb_);
+    bc.update(omb_, *Yb_, *invVarR_, *R_, geometry_.getComm());
+    posteriorObsAux_ = bc.posterior();
+  }
+  /// The bias with the posterior coefficients (null without EnKF bias correction)
+  std::shared_ptr<const ObsAux_> posteriorObsAux() const {return posteriorObsAux_;}
+  /// Bias of the H(x) of this solver (e.g. the posterior observer): \p aux instead of the
+  /// coefficients of the "obs bias.input file" (null: those)
+  void setObsAux(std::shared_ptr<const ObsAux_> aux) {obsAuxOverride_ = std::move(aux);}
 
   /// computes ensemble H(\p xx), returns mean H(\p xx), saves as hofx \p iteration
   virtual Observations_ computeHofX(const StateSet_ & xx, size_t iteration,
@@ -190,6 +208,8 @@ class LocalEnsembleSolver {
   std::unique_ptr<DeparturesEnsemble_> Yb_;   ///< ensemble perturbations in the observation space;
                                               ///< set in computeHofX method
   std::unique_ptr<ObsErrors_>  R_;         ///< observation errors, set in computeHofX method
+  std::shared_ptr<const ObsAux_> posteriorObsAux_;  ///< posterior bias (EnKF bias correction)
+  std::shared_ptr<const ObsAux_> obsAuxOverride_;   ///< bias of the H(x), if not from the files
   std::unique_ptr<Departures_> invVarR_;   ///< inverse observation error variance for assimilated
                                            ///< observations; set in initializeAssimilatedMask
   std::vector<ObsDataInt_> qcflags_;  ///< quality control flags
@@ -864,7 +884,8 @@ Observations<OBS> LocalEnsembleSolver<MODEL, OBS>::computeHofX(
     util::Duration default_tstep = (obspaces_.windowEnd() - obspaces_.windowStart()) * 2;
     const ModelAux_ moderr(geometry_, eckit::LocalConfiguration());
     const ModelAuxInc_  moderrinc(geometry_, eckit::LocalConfiguration());
-    const ObsAux_  obsaux(obspaces_, observersconf_);
+    const ObsAux_ obsauxRead(obspaces_, observersconf_);
+    const ObsAux_ & obsaux = obsAuxOverride_ ? *obsAuxOverride_ : obsauxRead;
     const ObsAuxInc_  obsauxinc(obspaces_, observersconf_);
 
     // set up postprocessors for the linear model run on ensemble perturbations
@@ -941,7 +962,8 @@ Observations<OBS> LocalEnsembleSolver<MODEL, OBS>::computeHofX(
         default_tstep = (obspaces_.windowEnd() - obspaces_.windowStart()) * 2;
 
         const ModelAux_ moderr(geometry_, eckit::LocalConfiguration());
-        const ObsAux_  obsaux(obspaces_, observersconf_);
+        const ObsAux_ obsauxRead(obspaces_, observersconf_);
+        const ObsAux_ & obsaux = obsAuxOverride_ ? *obsAuxOverride_ : obsauxRead;
 
         // Construct a single-member StateSet and populate it from ens_xx
         StateSet_ member_xx(geometry_, ens_xx.variables(), times, ens_xx.commTime());
@@ -1026,7 +1048,8 @@ Observations<OBS> LocalEnsembleSolver<MODEL, OBS>::computeControlInnovations(
     std::unique_ptr<PseudoModel_> pseudomodel(new PseudoModel_(xc, default_tstep));
     const Model_ model(std::move(pseudomodel));
     const ModelAux_ moderr(ctlGeom, eckit::LocalConfiguration());
-    const ObsAux_ obsaux(obspaces_, observersconf_);
+    const ObsAux_ obsauxRead(obspaces_, observersconf_);
+    const ObsAux_ & obsaux = obsAuxOverride_ ? *obsAuxOverride_ : obsauxRead;
 
     // QC flags, obs errors and obs bias of H(xc) overwrite those saved for H(xbmean)
     eckit::LocalConfiguration config;

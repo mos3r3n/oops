@@ -47,6 +47,7 @@ list(
   oops/assimilation/DualMinimizer.h
   oops/assimilation/DualVector.h
   oops/assimilation/EAKFSolver.h
+  oops/assimilation/EnKFBiasCorrection.h
   oops/assimilation/ETKFLinearAlgebra.cc
   oops/assimilation/ETKFLinearAlgebra.h
   oops/assimilation/FGMRES.h
