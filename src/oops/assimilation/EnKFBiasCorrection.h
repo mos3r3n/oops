@@ -100,13 +100,18 @@ bool patchObs(const T &, std::vector<bool> &, std::false_type) {return false;}
 ///       anchor obs spaces: [...]       # default: all obs spaces without "enkf bc"
 ///       tile size: 1200e3              # m, default 0: H Bx H^T localized by tiles of this size
 ///                                     # (block diagonal); 0: one tile, no localization
+///       vertical localization: true    # default true: GETKF, the members' modulated columns
+///                                     # H(Z) (vertical localization as in the update; the
+///                                     # static part of a hybrid stays unmodulated)
 /// \endcode
 /// With "update covariance: ensemble" the obs spaces are solved together with the anchors:
 /// without them the coefficients absorb background biases; without localization (tile size 0)
 /// spurious long-range ensemble covariances swamp the anchors over large domains. In a linear
 /// test (30 members, background bias 0.3, true bias 0.5) the coefficient error was 0.36 for one
 /// obs space alone, 0.25 with the anchors and no localization, 0.07 with the anchors and tiles
-/// of 2-8 localization length scales (0.06 with the true B).
+/// of 2-8 localization length scales (0.06 with the true B). In a vertical-section test (radiance
+/// weighting functions, sondes as anchors) the modulated columns reduced it from 0.075 to 0.060
+/// (0.052 with the true B).
 /// P are the predictors of the control member's H(x), or of the background mean state's (saved
 /// by ufo as EnKFBCPredictor<k>, kept by keepPredictors), H Bx H^T the background covariance of
 /// the observation priors as the update uses it (the members' with the prior multiplicative
@@ -413,6 +418,17 @@ class EnKFBiasCorrection {
       Eigen::MatrixXd F = Eigen::MatrixXd::Zero(nm * nc, ntiles);
       Eigen::MatrixXd E = Eigen::MatrixXd::Zero(nm, ntiles);
       size_t nanchor = 0;
+      // Y^T R^-1 Y by blocks of columns (matrix products instead of rank-one updates, the
+      // rank being up to the number of modulated columns)
+      const Eigen::Index nbatch = 256;
+      std::vector<Eigen::MatrixXd> Yt(ntiles);
+      std::vector<Eigen::Index> nb(ntiles, 0);
+      auto flush = [&](const size_t t) {
+        if (nb[t] == 0) return;
+        Eigen::Map<Eigen::MatrixXd> Gt(G.col(t).data(), nm, nm);
+        Gt.noalias() += Yt[t].leftCols(nb[t]) * Yt[t].leftCols(nb[t]).transpose();
+        nb[t] = 0;
+      };
       for (const Obs & o : obs) {
         Block * bk = blockOf[o.jj] >= 0 ? &blocks[blockOf[o.jj]] : nullptr;
         Eigen::VectorXd pk(bk ? bk->npred : 0);
@@ -422,8 +438,9 @@ class EnKFBiasCorrection {
           if (bk && !predictors(*bk, i, pk)) continue;
           backgroundColumn(o.jj, i, y);
           const size_t t = tileIndex(o.tile[l]);
-          Eigen::Map<Eigen::MatrixXd> Gt(G.col(t).data(), nm, nm);
-          Gt.noalias() += o.iv[i] * y * y.transpose();
+          if (Yt[t].cols() == 0) Yt[t].resize(nm, nbatch);
+          Yt[t].col(nb[t]++) = std::sqrt(o.iv[i]) * y;
+          if (nb[t] == nbatch) flush(t);
           E.col(t) += (o.iv[i] * o.d[i]) * y;
           if (bk) {
             const Eigen::Index k0 = bk->off + (i % o.nvars) * bk->npred;
@@ -437,6 +454,7 @@ class EnKFBiasCorrection {
           }
         }
       }
+      for (size_t t = 0; t < ntiles; ++t) flush(t);
       sumM(Q);
       sumV(c);
       sumM(G);

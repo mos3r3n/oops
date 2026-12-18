@@ -598,6 +598,15 @@ template <typename MODEL, typename OBS>
 void AugmentedLocalEnsembleSolver<MODEL, OBS>::obsBackgroundCovariance(
     typename EnKFBiasCorrection<MODEL, OBS>::ObsCovarianceParts & parts) {
   LocalEnsembleSolver<MODEL, OBS>::obsBackgroundCovariance(parts);   // members, with mult
+  // vertical localization: the members' modulated columns H(Z) (GETKF), as the update uses them
+  // (B_loc = mult Z Z^T / (N - 1)); not with scale-dependent localization, whose H(Z) hold the
+  // residual band only
+  const bool vloc = this->enkfbcconf_.getBool("vertical localization", true);
+  if (vloc && HZb_ && neig_ > 1 && !sdl_) {
+    parts[0].first = HZb_.get();
+    Log::info() << "EnKF bias correction: vertically localized background covariance ("
+                << neig_ << " modulated columns per member)" << std::endl;
+  }
   if (!hybrid_ || !HXs_) return;
   // alpha and f_s from the prior innovations, as without bias correction; prepareUpdate keeps them
   if (!hybridCoefficientsDone_) computeHybridCoefficients();

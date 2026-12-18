@@ -92,7 +92,8 @@ inline const std::map<std::string, std::vector<std::string>> & knownKeys() {
           "inverse analysis error covariance decomposition method", "fortran ETKF",
           "cross validation", "hybrid", "scale dependent localization", "lpf", "sequential",
           "qceff", "enkf bias correction"}},
-    {"enkf bias correction", {"anchoring", "anchor obs spaces", "tile size"}},
+    {"enkf bias correction", {"anchoring", "anchor obs spaces", "tile size",
+                              "vertical localization"}},
     {"inflation", {"mult", "rtps", "rtpp"}},
     {"vertical localization", {"fraction of retained variance", "identity", "lengthscale",
                                "lengthscale units", "list of eigen vectors to read",
@@ -245,7 +246,8 @@ inline std::string summary(const eckit::Configuration & config) {
         os << ": ";
         for (size_t k = 0; k < an.size(); ++k) os << (k ? ", " : "") << an[k];
       }
-      os << ", tile size " << ebc.getDouble("tile size", 0.0) << " m)";
+      os << ", tile size " << ebc.getDouble("tile size", 0.0) << " m, vertical localization "
+         << detail::yesNo(ebc.getBool("vertical localization", true)) << ")";
     }
     os << std::endl;
   }
