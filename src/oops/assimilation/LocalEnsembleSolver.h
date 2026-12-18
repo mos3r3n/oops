@@ -106,11 +106,12 @@ class LocalEnsembleSolver {
   /// observation errors for the update. After computeHofX (and computeControlInnovations) of
   /// iteration 0, before measurementUpdate; does nothing without "enkf bc".
   void enkfBiasCorrection() {
-    EnKFBiasCorrection<MODEL, OBS> bc(obspaces_, observersconf_);
-    if (!bc.active()) return;
+    if (!enkfbc_) enkfbc_ = std::make_unique<EnKFBiasCorrection<MODEL, OBS>>(obspaces_,
+                                                                              observersconf_);
+    if (!enkfbc_->active()) return;
     ASSERT(R_ && invVarR_ && Yb_);
-    bc.update(omb_, *Yb_, *invVarR_, *R_, geometry_.getComm());
-    posteriorObsAux_ = bc.posterior();
+    enkfbc_->update(omb_, *Yb_, *invVarR_, *R_, geometry_.getComm());
+    posteriorObsAux_ = enkfbc_->posterior();
   }
   /// The bias with the posterior coefficients (null without EnKF bias correction)
   std::shared_ptr<const ObsAux_> posteriorObsAux() const {return posteriorObsAux_;}
@@ -208,6 +209,14 @@ class LocalEnsembleSolver {
   std::unique_ptr<DeparturesEnsemble_> Yb_;   ///< ensemble perturbations in the observation space;
                                               ///< set in computeHofX method
   std::unique_ptr<ObsErrors_>  R_;         ///< observation errors, set in computeHofX method
+  std::unique_ptr<EnKFBiasCorrection<MODEL, OBS>> enkfbc_;   ///< EnKF bias correction
+  /// EnKF bias correction: keep the predictors of the H(x) just computed (iteration 0)
+  void keepEnKFBCPredictors(const size_t iteration, const std::string & source) {
+    if (iteration != 0) return;
+    if (!enkfbc_) enkfbc_ = std::make_unique<EnKFBiasCorrection<MODEL, OBS>>(obspaces_,
+                                                                              observersconf_);
+    if (enkfbc_->active()) enkfbc_->keepPredictors(source);
+  }
   std::shared_ptr<const ObsAux_> posteriorObsAux_;  ///< posterior bias (EnKF bias correction)
   std::shared_ptr<const ObsAux_> obsAuxOverride_;   ///< bias of the H(x), if not from the files
   std::unique_ptr<Departures_> invVarR_;   ///< inverse observation error variance for assimilated
@@ -904,6 +913,8 @@ Observations<OBS> LocalEnsembleSolver<MODEL, OBS>::computeHofX(
     // about this trajectory. save obs errors and qc flags for H(mean(Xb))
     computeHofX4D(config, xbmean_, y_mean_xb, flength, default_tstep, obsaux, moderr,
                   *R_, qcflags_);
+    // EnKF bias correction: predictors of the background mean state (before the members)
+    keepEnKFBCPredictors(iteration, "background mean state");
     y_mean_xb.save("hofx_y_mean_xb"+std::to_string(iteration));
     // QC flags and Obs errors are set to that of the H(mean(Xb))
     R_->save("ObsError");
@@ -1065,6 +1076,8 @@ Observations<OBS> LocalEnsembleSolver<MODEL, OBS>::computeControlInnovations(
     hofx.initialize(ctlGeom, obsaux, *R_, post, config);
     model.forecast(init_xx, moderr, flength, post);
     hofx.finalize(ycontrol, qcflags_);
+    // EnKF bias correction: predictors of the control member (replace the mean state's)
+    keepEnKFBCPredictors(iteration, "control member");
     ycontrol.save(hofxName);
     R_->save("ObsError");
   }

@@ -132,6 +132,22 @@ class EnKFBiasCorrection {
   /// Some observer has "obs bias.enkf bc"
   bool active() const {return !spaces_.empty();}
 
+  /// Keeps the predictors of the H(x) just computed as EnKFBCPredictorPrior<k> (ufo saves them
+  /// as EnKFBCPredictor<k> at every H(x), so that the ensemble members would overwrite them):
+  /// called after the H(x) of the background mean state, then after the H(x) of the control
+  /// member if any, so that the update uses the control member's, else the mean state's.
+  /// \p source names them in the log.
+  void keepPredictors(const std::string & source) {
+    for (const Space & sp : spaces_) {
+      const size_t npred = numPredictors(sp);
+      for (size_t jp = 0; jp < npred; ++jp) {
+        const ObsVector_ pv(obspaces_[sp.jj], "EnKFBCPredictor" + std::to_string(jp));
+        pv.save("EnKFBCPredictorPrior" + std::to_string(jp));
+      }
+    }
+    source_ = source;
+  }
+
   /// After the prior H(x) (and the control innovations), before the update: the coefficient
   /// update db (written to each "obs bias.output file", analysis variances to
   /// "covariance.output file") and the inflation of the observation errors of the
@@ -178,6 +194,7 @@ class EnKFBiasCorrection {
                               Here());
       }
       const size_t npred = ncoef / nvars;
+      ASSERT(npred == numPredictors(sp));
 
       // observations on this task: innovations, inverse variances, predictors, ownership
       std::vector<double> d, iv;
@@ -186,8 +203,11 @@ class EnKFBiasCorrection {
       const size_t nobs = d.size();
       ASSERT(iv.size() == nobs && nobs % nvars == 0);
       std::vector<std::vector<double>> pred(npred);
+      // predictors of the control member or of the background mean state (keepPredictors);
+      // without (H(x) read from disk) those of the last H(x)
+      const std::string pgroup = source_.empty() ? "EnKFBCPredictor" : "EnKFBCPredictorPrior";
       for (size_t jp = 0; jp < npred; ++jp) {
-        const ObsVector_ pv(obspaces_[jj], "EnKFBCPredictor" + std::to_string(jp));
+        const ObsVector_ pv(obspaces_[jj], pgroup + std::to_string(jp));
         pv.serialize(pred[jp]);
         ASSERT(pred[jp].size() == nobs);
       }
@@ -309,7 +329,9 @@ class EnKFBiasCorrection {
         comm.allReduceInPlace(maxRatio, eckit::mpi::max());
       }
 
-      Log::info() << "EnKF bias correction, " << name << ": " << nused << " observations, "
+      Log::info() << "EnKF bias correction, " << name << ": predictors of the "
+                  << (source_.empty() ? std::string("last H(x) (H(x) read from disk)") : source_)
+                  << ", " << nused << " observations, "
                   << act.size() << " of " << ncoef << " coefficients updated (rms increment "
                   << (act.empty() ? 0.0 : db.norm() / std::sqrt(static_cast<double>(act.size())))
                   << ", update covariance " << sp.update << "), obs error inflation "
@@ -326,6 +348,14 @@ class EnKFBiasCorrection {
   std::shared_ptr<const ObsAux_> posterior() const {return posterior_;}
 
  private:
+  struct Space;
+  /// number of predictors with adjustable coefficients of obs space \p sp
+  size_t numPredictors(const Space & sp) const {
+    const ObsAuxInc_ inc(obspaces_[sp.jj], sp.biasConf);
+    const size_t nvars = obspaces_[sp.jj].assimvariables().size();
+    ASSERT(nvars > 0 && inc.serialSize() % nvars == 0);
+    return inc.serialSize() / nvars;
+  }
   struct Space {
     size_t jj = 0;
     eckit::LocalConfiguration biasConf;
@@ -336,6 +366,7 @@ class EnKFBiasCorrection {
   const eckit::LocalConfiguration observersConf_;
   std::vector<Space> spaces_;
   std::shared_ptr<ObsAux_> posterior_;
+  std::string source_;   ///< whose predictors are kept (empty: none kept)
 };
 
 }  // namespace oops
