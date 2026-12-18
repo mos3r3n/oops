@@ -106,8 +106,8 @@ class LocalEnsembleSolver {
   /// observation errors for the update. After computeHofX (and computeControlInnovations) of
   /// iteration 0, before measurementUpdate; does nothing without "enkf bc".
   void enkfBiasCorrection() {
-    if (!enkfbc_) enkfbc_ = std::make_unique<EnKFBiasCorrection<MODEL, OBS>>(obspaces_,
-                                                                              observersconf_);
+    if (!enkfbc_) enkfbc_ = std::make_unique<EnKFBiasCorrection<MODEL, OBS>>(
+        obspaces_, observersconf_, enkfbcconf_);
     if (!enkfbc_->active()) return;
     ASSERT(R_ && invVarR_ && Yb_);
     typename EnKFBiasCorrection<MODEL, OBS>::ObsCovarianceParts parts;
@@ -225,8 +225,8 @@ class LocalEnsembleSolver {
   /// EnKF bias correction: keep the predictors of the H(x) just computed (iteration 0)
   void keepEnKFBCPredictors(const size_t iteration, const std::string & source) {
     if (iteration != 0) return;
-    if (!enkfbc_) enkfbc_ = std::make_unique<EnKFBiasCorrection<MODEL, OBS>>(obspaces_,
-                                                                              observersconf_);
+    if (!enkfbc_) enkfbc_ = std::make_unique<EnKFBiasCorrection<MODEL, OBS>>(
+        obspaces_, observersconf_, enkfbcconf_);
     if (enkfbc_->active()) enkfbc_->keepPredictors(source);
   }
   std::shared_ptr<const ObsAux_> posteriorObsAux_;  ///< posterior bias (EnKF bias correction)
@@ -244,6 +244,8 @@ class LocalEnsembleSolver {
   const Variables incvars_;
   const eckit::LocalConfiguration obsconf_;  ///< configuration for observations
   const eckit::LocalConfiguration observersconf_;  ///< configuration for observations.observers
+  /// "local ensemble DA.enkf bias correction" (anchoring, tile size)
+  const eckit::LocalConfiguration enkfbcconf_;
   std::unique_ptr<ObsLocalizations_> obsloc_;          ///< observation space localization
 
   bool doCrossValidation;  ///< cross validation trigger
@@ -393,6 +395,7 @@ LocalEnsembleSolver<MODEL, OBS>::LocalEnsembleSolver(ObsSpaces_ & obspaces,
     incvars_(incvars),
     obsconf_(config, "observations"),
     observersconf_(obsconf_, "observers"),
+    enkfbcconf_(config.getSubConfiguration("local ensemble DA.enkf bias correction")),
     nsubens_(1) {
   // keys and combination of methods checked in one place, and the method logged
   localens::checkConfiguration(config);

@@ -91,7 +91,8 @@ inline const std::map<std::string, std::vector<std::string>> & knownKeys() {
           "use nerger regulation", "unperturbed obs ensemble member index",
           "inverse analysis error covariance decomposition method", "fortran ETKF",
           "cross validation", "hybrid", "scale dependent localization", "lpf", "sequential",
-          "qceff"}},
+          "qceff", "enkf bias correction"}},
+    {"enkf bias correction", {"anchoring", "anchor obs spaces", "tile size"}},
     {"inflation", {"mult", "rtps", "rtpp"}},
     {"vertical localization", {"fraction of retained variance", "identity", "lengthscale",
                                "lengthscale units", "list of eigen vectors to read",
@@ -235,6 +236,17 @@ inline std::string summary(const eckit::Configuration & config) {
     os << "  EnKF bias c.  : ";
     if (bc.empty()) os << "off";
     for (size_t k = 0; k < bc.size(); ++k) os << (k ? ", " : "") << bc[k];
+    if (!bc.empty()) {
+      const eckit::LocalConfiguration ebc = led.has("enkf bias correction") ?
+          eckit::LocalConfiguration(led, "enkf bias correction") : eckit::LocalConfiguration();
+      os << " (anchoring " << detail::yesNo(ebc.getBool("anchoring", true));
+      if (ebc.has("anchor obs spaces")) {
+        const std::vector<std::string> an = ebc.getStringVector("anchor obs spaces");
+        os << ": ";
+        for (size_t k = 0; k < an.size(); ++k) os << (k ? ", " : "") << an[k];
+      }
+      os << ", tile size " << ebc.getDouble("tile size", 0.0) << " m)";
+    }
     os << std::endl;
   }
 
