@@ -145,7 +145,7 @@ class EnKFBiasCorrection {
     auto prior = std::make_unique<ObsAux_>(obspaces_, observersConf_);
     posterior_ = std::make_shared<ObsAux_>(*prior, true);
     eckit::LocalConfiguration iter;
-    iter.set("iteration", "0");
+    iter.set("iteration", 0);   // ufo ObsBiasCovariance::linearize: getInt("iteration")
     const Eigen::MatrixXf & Y = Yb.data();
     const Eigen::Index nm = Y.rows();
 
