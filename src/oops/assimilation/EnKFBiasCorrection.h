@@ -55,6 +55,20 @@ bool patchObs(const T & os, std::vector<bool> & patch, std::true_type) {
 }
 template <typename T>
 bool patchObs(const T &, std::vector<bool> &, std::false_type) {return false;}
+/// OBS::ObsAuxCovariance has setAnalysisVariances(OBS::ObsAuxIncrement) (ufo): the variances
+/// written to "covariance.output file" are then the posterior ones computed here
+template <typename C, typename I, typename = void>
+struct HasSetAnalysisVariances : std::false_type {};
+template <typename C, typename I>
+struct HasSetAnalysisVariances<C, I, std::void_t<decltype(std::declval<C &>().setAnalysisVariances(
+    std::declval<const I &>()))>> : std::true_type {};
+template <typename C, typename I>
+bool setAnalysisVariances(C & cov, const I & var, std::true_type) {
+  cov.setAnalysisVariances(var);
+  return true;
+}
+template <typename C, typename I>
+bool setAnalysisVariances(C &, const I &, std::false_type) {return false;}
 }  // namespace enkfbc_detail
 
 // -----------------------------------------------------------------------------
@@ -85,11 +99,13 @@ bool patchObs(const T &, std::vector<bool> &, std::false_type) {return false;}
 ///       predictors: [...]             # predictors with coefficients updated by the EnKF
 ///       state update: corrected innovations   # or "corrected innovations, inflated
 ///                                             # errors", or "inflated errors"
-///       update covariance: diagonal   # Rs: R + diag(H Bx H^T) (diagonal), or the ensemble
-///                                     # H Bx H^T exactly by the Woodbury identity (ensemble)
+///       update covariance: ensemble   # Rs: the ensemble H Bx H^T by the Woodbury identity,
+///                                     # with the anchors (ensemble, default), or
+///                                     # R + diag(H Bx H^T), this obs space alone (diagonal)
 ///     covariance: {...}               # Bb (as VarBC): prior variances, inflation, freezing of
 ///                                     # the channels with few observations; output file: the
-///                                     # analysis variances for the next cycle
+///                                     # analysis variances for the next cycle, diag(Pb^a)
+///                                     # (ufo ObsBiasCovariance::setAnalysisVariances)
 /// \endcode
 /// and for all of them in the solver configuration (optional):
 /// \code{.yaml}
@@ -166,7 +182,7 @@ class EnKFBiasCorrection {
                               Here());
       }
       sp.stateUpdate = su;
-      sp.update = bc.getString("update covariance", "diagonal");
+      sp.update = bc.getString("update covariance", "ensemble");
       if (sp.update != "diagonal" && sp.update != "ensemble") {
         throw eckit::BadValue("obs bias.enkf bc.update covariance: diagonal or ensemble",
                               Here());
@@ -175,6 +191,23 @@ class EnKFBiasCorrection {
         throw eckit::NotImplemented("obs bias.enkf bc with 'bc by record'", Here());
       }
       spaces_.push_back(std::move(sp));
+    }
+    // the anchor obs spaces must exist (a misspelt name would silently drop the anchoring)
+    for (const std::string & an : anchorNames_) {
+      size_t jfound = obspaces_.size();
+      for (size_t jj = 0; jj < obspaces_.size(); ++jj) {
+        if (obspaces_[jj].obsname() == an) jfound = jj;
+      }
+      if (jfound == obspaces_.size()) {
+        throw eckit::BadValue("local ensemble DA.enkf bias correction.anchor obs spaces: no obs "
+                              "space named '" + an + "'", Here());
+      }
+      for (const Space & sp : spaces_) {
+        if (sp.jj == jfound) {
+          Log::warning() << "EnKF bias correction: anchor obs space " << an << " is bias "
+                         << "corrected itself; it is not used as an anchor" << std::endl;
+        }
+      }
     }
   }
 
@@ -228,14 +261,20 @@ class EnKFBiasCorrection {
     for (const auto & part : HBH) nm += part.first->data().rows();
 
     // the observation's background perturbations (all parts, scaled): HBH^T = y y^T
+    // (false: a perturbation is missing or not finite, the observation is left out)
+    const float missf = util::missingValue<float>();
     auto backgroundColumn = [&](const size_t jj, const size_t i, Eigen::VectorXd & y) {
       Eigen::Index r = 0;
       for (const auto & part : HBH) {
         const Eigen::MatrixXf & Yp = part.first->data();
-        y.segment(r, Yp.rows()) = std::sqrt(part.second) *
-            Yp.col(part.first->serialOffset(jj) + i).template cast<double>();
+        const auto col = Yp.col(part.first->serialOffset(jj) + i);
+        for (Eigen::Index k = 0; k < col.size(); ++k) {
+          if (col(k) == missf || !std::isfinite(col(k))) return false;
+        }
+        y.segment(r, Yp.rows()) = std::sqrt(part.second) * col.template cast<double>();
         r += Yp.rows();
       }
+      return true;
     };
     auto sumM = [&](Eigen::MatrixXd & M) {
       if (M.size() > 0) comm.allReduceInPlace(M.data(), M.data() + M.size(), eckit::mpi::sum());
@@ -320,9 +359,10 @@ class EnKFBiasCorrection {
       Eigen::VectorXd pk(bk.npred);
       for (size_t i = 0; i < bk.d.size(); ++i) {
         if (!bk.patch[i / bk.nvars] || bk.d[i] == miss || bk.iv[i] == miss ||
-            !(bk.iv[i] > 0.0) || !predictors(bk, i, pk)) continue;
+            !(bk.iv[i] > 0.0) || !predictors(bk, i, pk) || !backgroundColumn(bk.sp->jj, i, y)) {
+          continue;
+        }
         const size_t k0 = (i % bk.nvars) * bk.npred;   // coefficients of this channel
-        backgroundColumn(bk.sp->jj, i, y);
         const double w = 1.0 / (1.0 / bk.iv[i] + y.squaredNorm());
         bk.Q.block(k0, k0, bk.npred, bk.npred) += w * pk * pk.transpose();
         bk.c.segment(k0, bk.npred) += (w * bk.d[i]) * pk;
@@ -409,68 +449,93 @@ class EnKFBiasCorrection {
                                    keys.begin());
       };
 
-      // P^T R^-1 P, P^T R^-1 d (all observations), and per tile Y^T R^-1 Y, Y^T R^-1 P,
-      // Y^T R^-1 d (Y: background perturbations / sqrt(N-1); P = 0 for the anchors)
+      // P^T R^-1 P and P^T R^-1 d over all observations (P = 0 for the anchors), and which
+      // observations enter (valid innovation, error, predictors and perturbations)
       const Eigen::Index nc = static_cast<Eigen::Index>(ncJoint);
       Eigen::MatrixXd Q = Eigen::MatrixXd::Zero(nc, nc);
       Eigen::VectorXd c = Eigen::VectorXd::Zero(nc);
-      Eigen::MatrixXd G = Eigen::MatrixXd::Zero(nm * nm, ntiles);
-      Eigen::MatrixXd F = Eigen::MatrixXd::Zero(nm * nc, ntiles);
-      Eigen::MatrixXd E = Eigen::MatrixXd::Zero(nm, ntiles);
       size_t nanchor = 0;
-      // Y^T R^-1 Y by blocks of columns (matrix products instead of rank-one updates, the
-      // rank being up to the number of modulated columns)
-      const Eigen::Index nbatch = 256;
-      std::vector<Eigen::MatrixXd> Yt(ntiles);
-      std::vector<Eigen::Index> nb(ntiles, 0);
-      auto flush = [&](const size_t t) {
-        if (nb[t] == 0) return;
-        Eigen::Map<Eigen::MatrixXd> Gt(G.col(t).data(), nm, nm);
-        Gt.noalias() += Yt[t].leftCols(nb[t]) * Yt[t].leftCols(nb[t]).transpose();
-        nb[t] = 0;
-      };
-      for (const Obs & o : obs) {
+      std::vector<std::vector<char>> used(obs.size());
+      for (size_t io = 0; io < obs.size(); ++io) {
+        const Obs & o = obs[io];
         Block * bk = blockOf[o.jj] >= 0 ? &blocks[blockOf[o.jj]] : nullptr;
         Eigen::VectorXd pk(bk ? bk->npred : 0);
+        used[io].assign(o.d.size(), 0);
         for (size_t i = 0; i < o.d.size(); ++i) {
-          const size_t l = i / o.nvars;
-          if (!o.patch[l] || o.d[i] == miss || o.iv[i] == miss || !(o.iv[i] > 0.0)) continue;
+          if (!o.patch[i / o.nvars] || o.d[i] == miss || o.iv[i] == miss ||
+              !(o.iv[i] > 0.0)) continue;
           if (bk && !predictors(*bk, i, pk)) continue;
-          backgroundColumn(o.jj, i, y);
-          const size_t t = tileIndex(o.tile[l]);
-          if (Yt[t].cols() == 0) Yt[t].resize(nm, nbatch);
-          Yt[t].col(nb[t]++) = std::sqrt(o.iv[i]) * y;
-          if (nb[t] == nbatch) flush(t);
-          E.col(t) += (o.iv[i] * o.d[i]) * y;
+          if (!backgroundColumn(o.jj, i, y)) continue;
+          used[io][i] = 1;
           if (bk) {
             const Eigen::Index k0 = bk->off + (i % o.nvars) * bk->npred;
             Q.block(k0, k0, bk->npred, bk->npred) += o.iv[i] * pk * pk.transpose();
             c.segment(k0, bk->npred) += (o.iv[i] * o.d[i]) * pk;
-            Eigen::Map<Eigen::MatrixXd> Ft(F.col(t).data(), nm, nc);
-            Ft.middleCols(k0, bk->npred) += o.iv[i] * y * pk.transpose();
             ++bk->nused;
           } else {
             ++nanchor;
           }
         }
       }
-      for (size_t t = 0; t < ntiles; ++t) flush(t);
       sumM(Q);
       sumV(c);
-      sumM(G);
-      sumM(F);
-      sumM(E);
       comm.allReduceInPlace(nanchor, eckit::mpi::sum());
       for (Block & bk : blocks) {
         if (bk.joint) comm.allReduceInPlace(bk.nused, eckit::mpi::sum());
       }
-      // Rs^-1 = R^-1 - R^-1 Y (I + Y^T R^-1 Y)^-1 Y^T R^-1, tile by tile
-      for (size_t t = 0; t < ntiles; ++t) {
-        const Eigen::Map<const Eigen::MatrixXd> Gt(G.col(t).data(), nm, nm);
-        const Eigen::Map<const Eigen::MatrixXd> Ft(F.col(t).data(), nm, nc);
-        const Eigen::LDLT<Eigen::MatrixXd> IG((Eigen::MatrixXd::Identity(nm, nm) + Gt).eval());
-        Q -= Ft.transpose() * IG.solve(Ft);
-        c -= Ft.transpose() * IG.solve(E.col(t));
+
+      // per tile Y^T R^-1 Y, Y^T R^-1 P, Y^T R^-1 d (Y: the scaled background perturbations),
+      // then Rs^-1 = R^-1 - R^-1 Y (I + Y^T R^-1 Y)^-1 Y^T R^-1 tile by tile. Tiles in chunks,
+      // so that the sums reduced at once stay below about 128 MB.
+      const size_t perTile = static_cast<size_t>(nm * nm + nm * nc + nm);
+      const size_t chunk = std::max<size_t>(1, (static_cast<size_t>(16) << 20) / perTile);
+      const Eigen::Index nbatch = 256;   // Y^T R^-1 Y by matrix products of 256 columns
+      for (size_t t0 = 0; t0 < ntiles; t0 += chunk) {
+        const size_t nt = std::min(chunk, ntiles - t0);
+        Eigen::MatrixXd G = Eigen::MatrixXd::Zero(nm * nm, nt);
+        Eigen::MatrixXd F = Eigen::MatrixXd::Zero(nm * nc, nt);
+        Eigen::MatrixXd E = Eigen::MatrixXd::Zero(nm, nt);
+        std::vector<Eigen::MatrixXd> Yt(nt);
+        std::vector<Eigen::Index> nb(nt, 0);
+        auto flush = [&](const size_t t) {
+          if (nb[t] == 0) return;
+          Eigen::Map<Eigen::MatrixXd> Gt(G.col(t).data(), nm, nm);
+          Gt.noalias() += Yt[t].leftCols(nb[t]) * Yt[t].leftCols(nb[t]).transpose();
+          nb[t] = 0;
+        };
+        for (size_t io = 0; io < obs.size(); ++io) {
+          const Obs & o = obs[io];
+          Block * bk = blockOf[o.jj] >= 0 ? &blocks[blockOf[o.jj]] : nullptr;
+          Eigen::VectorXd pk(bk ? bk->npred : 0);
+          for (size_t i = 0; i < o.d.size(); ++i) {
+            if (!used[io][i]) continue;
+            const size_t tg = tileIndex(o.tile[i / o.nvars]);
+            if (tg < t0 || tg >= t0 + nt) continue;
+            const size_t t = tg - t0;
+            backgroundColumn(o.jj, i, y);
+            if (Yt[t].cols() == 0) Yt[t].resize(nm, nbatch);
+            Yt[t].col(nb[t]++) = std::sqrt(o.iv[i]) * y;
+            if (nb[t] == nbatch) flush(t);
+            E.col(t) += (o.iv[i] * o.d[i]) * y;
+            if (bk) {
+              predictors(*bk, i, pk);
+              const Eigen::Index k0 = bk->off + (i % o.nvars) * bk->npred;
+              Eigen::Map<Eigen::MatrixXd> Ft(F.col(t).data(), nm, nc);
+              Ft.middleCols(k0, bk->npred) += o.iv[i] * y * pk.transpose();
+            }
+          }
+        }
+        for (size_t t = 0; t < nt; ++t) flush(t);
+        sumM(G);
+        sumM(F);
+        sumM(E);
+        for (size_t t = 0; t < nt; ++t) {
+          const Eigen::Map<const Eigen::MatrixXd> Gt(G.col(t).data(), nm, nm);
+          const Eigen::Map<const Eigen::MatrixXd> Ft(F.col(t).data(), nm, nc);
+          const Eigen::LDLT<Eigen::MatrixXd> IG((Eigen::MatrixXd::Identity(nm, nm) + Gt).eval());
+          Q -= Ft.transpose() * IG.solve(Ft);
+          c -= Ft.transpose() * IG.solve(E.col(t));
+        }
       }
       Q = 0.5 * (Q + Q.transpose());
       Eigen::VectorXd sig2(nc);
@@ -511,6 +576,24 @@ class EnKFBiasCorrection {
       inc.deserialize(dbv, ib);
       (*posterior_)[jj] += inc;
       (*posterior_)[jj].write(sp.biasConf);
+      // analysis variances for the next cycle: the diagonal of Pb^a (the coefficients not
+      // updated keep ufo's values)
+      {
+        ObsAuxInc_ pav(obspaces_[jj], sp.biasConf);
+        std::vector<double> pv(bk.ncoef);
+        for (size_t k = 0; k < bk.ncoef; ++k) pv[k] = bk.sig2(k) > 0.0 ? bk.Pa(k, k) : 0.0;
+        size_t ip = 0;
+        pav.deserialize(pv, ip);
+        const bool set = enkfbc_detail::setAnalysisVariances(
+            bk.cov->obsauxcovariance(), pav.obsauxincrement(),
+            enkfbc_detail::HasSetAnalysisVariances<typename OBS::ObsAuxCovariance,
+                                                   typename OBS::ObsAuxIncrement>{});
+        if (!set) {
+          Log::warning() << "EnKF bias correction, " << name << ": the observation bias "
+                         << "covariance cannot take the posterior variances; it writes its own"
+                         << std::endl;
+        }
+      }
       bk.cov->write(sp.biasConf);
 
       //   corrected innovations (none): d - P db and R; ..., inflated errors (posterior):
@@ -641,6 +724,7 @@ class EnKFBiasCorrection {
   /// tile of a location: latitude bands of tileSize_, each cut into about equal-area cells
   int64_t tileKey(double lon, double lat) const {
     if (!(tileSize_ > 0.0)) return 0;
+    if (!std::isfinite(lon) || !std::isfinite(lat)) return -1;   // one tile for all of them
     const double pi = std::acos(-1.0);
     const double dlat = tileSize_ / 6371229.0 * 180.0 / pi;   // degrees
     lat = std::max(-90.0, std::min(90.0, lat));
@@ -651,7 +735,7 @@ class EnKFBiasCorrection {
     const int64_t nlon = std::max(static_cast<int64_t>(1), static_cast<int64_t>(ncell));
     lon = std::fmod(std::fmod(lon, 360.0) + 360.0, 360.0);
     const int64_t ilon = std::min(nlon - 1, static_cast<int64_t>(std::floor(lon / (360.0 / nlon))));
-    return ilat * 1000000 + ilon;
+    return ilat * 1000000000 + ilon;   // nlon < 1e9 for tiles >= 1 cm
   }
   bool isAnchor(const std::string & name) const {
     if (!anchoring_) return false;

@@ -67,6 +67,10 @@ class ObsAuxCovariance : public util::Printable,
   /// Write this ObsAuxCovariance out to file
   void write(const eckit::Configuration &) const;
 
+  /// Accessors to the <OBS> implementation
+  const ObsAuxCovariance_ & obsauxcovariance() const {return *cov_;}
+  ObsAuxCovariance_ & obsauxcovariance() {return *cov_;}
+
  private:
   void print(std::ostream &) const;
   std::unique_ptr<ObsAuxCovariance_> cov_;
