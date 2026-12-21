@@ -225,9 +225,23 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   /// For the GETKF the forecast of a modulated perturbation is taken as the modulated forecast
   /// perturbation (the vertical modes do not change in time).
   Eigen::MatrixXd localImpact(const Eigen::VectorXd & dy, const ObsErrors_ & R,
-                              const Departures_ & locvector, const IncrementSet_ & fcPert,
-                              const Eigen::MatrixXd & gradient, const GeometryIterator_ & i,
-                              const std::string & method) override {
+                              const std::vector<std::vector<size_t>> & idx,
+                              const IncrementSet_ & fcPert, const Eigen::MatrixXd & gradient,
+                              const GeometryIterator_ & i, const std::string & method) override {
+    return localImpactImpl(dy, R, idx, fcPert, gradient, i, method);
+  }
+  Eigen::MatrixXd localImpact(const Eigen::VectorXd & dy, const LocalDiagonalR & R,
+                              const std::vector<std::vector<size_t>> & idx,
+                              const IncrementSet_ & fcPert, const Eigen::MatrixXd & gradient,
+                              const GeometryIterator_ & i, const std::string & method) override {
+    return localImpactImpl(dy, R, idx, fcPert, gradient, i, method);
+  }
+
+  template <typename OBSERR>
+  Eigen::MatrixXd localImpactImpl(const Eigen::VectorXd & dy, const OBSERR & R,
+                                  const std::vector<std::vector<size_t>> & idx,
+                                  const IncrementSet_ & fcPert, const Eigen::MatrixXd & gradient,
+                                  const GeometryIterator_ & i, const std::string & method) {
     util::Timer timer(classname(), "localImpact");
     // local forecast columns (nval x ncol) and their energy against the gradient (ncol x nterm)
     Eigen::MatrixXd Z;
@@ -240,20 +254,21 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
     const Eigen::MatrixXd energy = Z.transpose() * gradient;
     Eigen::MatrixXd sensitivity;   // (nloc x nterm)
     if (method == "preemptive") {
-      const Eigen::MatrixXf HZ = vertloc_.identity() ? this->Yb_->packEigen(locvector)
-                                                     : HZb_->packEigen(locvector);
+      const Eigen::MatrixXf HZ = vertloc_.identity() ? this->Yb_->packEigen(idx)
+                                                     : HZb_->packEigen(idx);
       const Eigen::MatrixXf HZRinv = oops::ETKF_YbRinv(HZ, R);              // HZ rho R^-1
       const float infl = this->inflopt_.getFloat("mult", 1.0);
       const Eigen::MatrixXf A = oops::ETKF_YbRinvYbpI(HZ, HZRinv, (nens_ - 1) / infl);
-      const auto [eival, eivec] = useSVD_ ? oops::SingularValueDecomposition(A)
+      const auto[eival, eivec] = useSVD_ ? oops::SingularValueDecomposition(A)
                                           : oops::Eigendecomposition(A);
       const Eigen::MatrixXd Pa = oops::ETKF_Pa(eival, eivec).template cast<double>();
       sensitivity = HZRinv.template cast<double>().transpose() * (Pa * energy);
     } else {
-      const Eigen::MatrixXf Ya = this->Ya_->packEigen(locvector);
+      const Eigen::MatrixXf Ya = this->Ya_->packEigen(idx);
       const Eigen::MatrixXf YaRinv = oops::ETKF_YbRinv(Ya, R);
       sensitivity = YaRinv.template cast<double>().transpose() * energy / (nens_ - 1.0);
     }
+    ASSERT(sensitivity.rows() == dy.size());
     return (sensitivity.array().colwise() * dy.array()).matrix();
   }
 

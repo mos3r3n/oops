@@ -357,13 +357,21 @@ class LocalEnsembleSolver {
   /// in the mask will become missing in the departures.
   void applyAssimilatedMask(Departures_ & dep) const { dep.mask(*invVarR_); }
 
-  /// EFSO contributions (nloc x nterm) of the local observations at grid point \p i, given the
-  /// local departures, localized R, local mask, the forecast perturbations and the local
-  /// gradient (localGradient). Solvers with EFSO override this.
+  /// EFSO contributions (nloc x nterm) of the local observations at grid point \p i, given
+  /// their departures, localized R (the dense ObsErrors or, sparse localization, the local
+  /// diagonal), serial indices per obs space, the forecast perturbations and the local
+  /// gradient (localGradient). Solvers with EFSO override these.
   virtual Eigen::MatrixXd localImpact(const Eigen::VectorXd &, const ObsErrors_ &,
-                                      const Departures_ &, const IncrementSet_ &,
-                                      const Eigen::MatrixXd &, const GeometryIterator_ &,
-                                      const std::string &) {
+                                      const std::vector<std::vector<size_t>> &,
+                                      const IncrementSet_ &, const Eigen::MatrixXd &,
+                                      const GeometryIterator_ &, const std::string &) {
+    throw eckit::NotImplemented("EFSO is not implemented for this local ensemble solver",
+                                Here());
+  }
+  virtual Eigen::MatrixXd localImpact(const Eigen::VectorXd &, const LocalDiagonalR &,
+                                      const std::vector<std::vector<size_t>> &,
+                                      const IncrementSet_ &, const Eigen::MatrixXd &,
+                                      const GeometryIterator_ &, const std::string &) {
     throw eckit::NotImplemented("EFSO is not implemented for this local ensemble solver",
                                 Here());
   }
@@ -1187,28 +1195,52 @@ void LocalEnsembleSolver<MODEL, OBS>::computeImpact(
   if (method == "ensemble" && !Ya_) {
     throw eckit::UserError("EFSO method 'ensemble' needs readPosteriorHofX first", Here());
   }
-  for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
-    // the local observations and their localization, as in measurementUpdate
-    Departures_ locvector(this->obspaces_);
-    locvector.ones();
-    this->obsloc().computeLocalization(i, locvector);
-    this->applyAssimilatedMask(locvector);
-    const Eigen::VectorXd local_omb_vec = this->omb_.packEigen(locvector);
-    if (local_omb_vec.size() == 0) continue;
-    if (useNergerRegulation_) {
-      const Departures_ localizationMask(locvector);
-      const Departures_ nergerBeta = this->computeNergerLocalR(locvector);
-      locvector /= nergerBeta;
-      locvector.mask(localizationMask);
+  const std::size_t nterm = efso.terms().size();
+  if (sparseLoc_ && !useNergerRegulation_ && this->sparseLocalUpdateAvailable()) {
+    // the local observations exactly as measurementUpdate takes them: sparse localization
+    // and the same local observation selection
+    prepareLocalObservations();
+    std::vector<std::vector<size_t>> idx;
+    std::vector<std::vector<double>> rho;
+    for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
+      localObservations(i, this->obsloc(), nullptr, idx, rho);
+      LocalObservations lo = gatherLocal(idx, rho);
+      std::vector<size_t> keep;
+      selectLocal(lo, keep, false);
+      if (lo.size() == 0) continue;
+      const Eigen::MatrixXd g = this->localGradient(gradient, i, termOfVariable, nterm);
+      const Eigen::MatrixXd contribution =
+          this->localImpact(lo.dy, LocalDiagonalR(lo.invVar), lo.idx, fcPert, g, i, method);
+      efso.accumulate(lo.idx, contribution);
     }
-    R_->localize(locvector);
-    const Eigen::MatrixXd g = this->localGradient(gradient, i, termOfVariable,
-                                                  efso.terms().size());
-    const Eigen::MatrixXd contribution =
-        this->localImpact(local_omb_vec, *R_, locvector, fcPert, g, i, method);
-    efso.accumulate(this->omb_, locvector, contribution);
+  } else {
+    if (!selCriterion_.empty()) {
+      throw eckit::NotImplemented("EFSO with local observation selection needs the sparse "
+                                  "local update", Here());
+    }
+    for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
+      // the local observations and their localization, as in measurementUpdate
+      Departures_ locvector(this->obspaces_);
+      locvector.ones();
+      this->obsloc().computeLocalization(i, locvector);
+      this->applyAssimilatedMask(locvector);
+      const Eigen::VectorXd local_omb_vec = this->omb_.packEigen(locvector);
+      if (local_omb_vec.size() == 0) continue;
+      const std::vector<std::vector<size_t>> idx = locvector.maskAndSerialIndices(locvector);
+      if (useNergerRegulation_) {
+        const Departures_ localizationMask(locvector);
+        const Departures_ nergerBeta = this->computeNergerLocalR(locvector);
+        locvector /= nergerBeta;
+        locvector.mask(localizationMask);
+      }
+      R_->localize(locvector);
+      const Eigen::MatrixXd g = this->localGradient(gradient, i, termOfVariable, nterm);
+      const Eigen::MatrixXd contribution =
+          this->localImpact(local_omb_vec, *R_, idx, fcPert, g, i, method);
+      efso.accumulate(idx, contribution);
+    }
   }
-  efso.finalize(geometry_.getComm());
+  efso.finalize();
 }
 
 // -----------------------------------------------------------------------------

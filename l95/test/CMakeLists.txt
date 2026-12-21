@@ -81,6 +81,8 @@ list( APPEND l95_test_input
   testinput/efso_getkf.yaml
   testinput/efso_getkf_observer.yaml
   testinput/efso_letkf.yaml
+  testinput/efso_letkf_select.yaml
+  testinput/efso_letkf_sparse.yaml
   testinput/efso_truth.yaml
   testinput/genenspert.yaml
   testinput/geometry.yaml
@@ -229,6 +231,7 @@ list( APPEND l95_testoutput
   testoutput/efso_getkf.test
   testoutput/efso_getkf_observer.test
   testoutput/efso_letkf.test
+  testoutput/efso_letkf_select.test
   testoutput/efso_truth.test
   testoutput/genenspert.test
   testoutput/getkf.test
@@ -880,6 +883,16 @@ ecbuild_add_test( TARGET oops_l95_efso_truth
 ecbuild_add_test( TARGET oops_l95_efso_letkf
                   COMMAND l95_efso.x
                   ARGS testinput/efso_letkf.yaml
+                  TEST_DEPENDS oops_l95_letkf oops_l95_efso_truth )
+
+ecbuild_add_test( TARGET oops_l95_efso_letkf_sparse
+                  COMMAND l95_efso.x
+                  ARGS testinput/efso_letkf_sparse.yaml
+                  TEST_DEPENDS oops_l95_letkf oops_l95_efso_truth )
+
+ecbuild_add_test( TARGET oops_l95_efso_letkf_select
+                  COMMAND l95_efso.x
+                  ARGS testinput/efso_letkf_select.yaml
                   TEST_DEPENDS oops_l95_letkf oops_l95_efso_truth )
 
 ecbuild_add_test( TARGET oops_l95_efso_getkf_observer

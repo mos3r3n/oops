@@ -1,0 +1,56 @@
+# EFSO of the LETKF with the sparse local-observation path: same impacts as efso_letkf
+time window:
+  begin: 2010-01-01T21:00:00Z
+  length: PT6H
+
+geometry:
+  resol: 40
+
+background:
+  members from template:
+    template:
+      date: 2010-01-02T00:00:00Z
+      filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+    pattern: %mem%
+    nmembers: 5
+
+observations:
+  observers:
+  - obs error:
+      covariance model: diagonal
+    obs localizations:
+      - lengthscale: .1
+    obs space:
+      obsdatain:          # written by the LETKF: hofx0_<i>, EffectiveError0
+        obsfile: Data/letkf.2010-01-02T00:00:00Z.obt
+      obsdataout:
+        obsfile: Data/efso_letkf_sparse.2010-01-02T00:00:00Z.obt
+    obs operator: {}
+
+local ensemble DA:      # as in the assimilation
+  solver: Deterministic LETKF
+  sparse localization: true
+  inflation:
+    rtps: 0.5
+    rtpp: 0.5
+    mult: 1.1
+
+efso:
+  method: preemptive
+  forecast ensemble:    # the background members run on to the verification time
+    members from template:
+      template:
+        date: 2010-01-02T03:00:00Z
+        filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1DT3H.l95
+      pattern: %mem%
+      nmembers: 5
+  verification state:
+    date: 2010-01-02T03:00:00Z
+    filename: Data/efso_truth.fc.2010-01-02T00:00:00Z.PT3H.l95
+  norm:
+    scalar: 1.0
+  test sum tolerance: 1.0e-5     # sum of impacts == actual change (float rounding)
+
+test:
+  reference filename: testoutput/efso_letkf.test
+  float relative tolerance: 1.0e-4

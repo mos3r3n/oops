@@ -49,6 +49,8 @@ list(
   oops/assimilation/EAKFSolver.h
   oops/assimilation/EnKFBiasCorrection.h
   oops/assimilation/ETKFLinearAlgebra.cc
+  oops/assimilation/EFSOCalculator.h
+  oops/assimilation/EFSOReduction.h
   oops/assimilation/ETKFLinearAlgebra.h
   oops/assimilation/FGMRES.h
   oops/assimilation/FGMRESMinimizer.h
@@ -338,6 +340,7 @@ list(
   oops/runs/ConvertToStructuredGrid.h
   oops/runs/DiffStates.h
   oops/runs/EnsembleApplication.h
+  oops/runs/EnsembleForecastSensitivity.h
   oops/runs/EnsembleGETKFApplication.h
   oops/runs/EnsembleInflation.h
   oops/runs/EnsMeanAndVariance.h
@@ -644,6 +647,7 @@ if(BUILD_TESTING)
     test/TestEnvironment.h
     test/TestFixture.h
 
+    test/assimilation/EFSOReduction.h
     test/assimilation/ETKF.h
     test/assimilation/FullGMRES.h
     test/assimilation/rotmat.h
@@ -1158,6 +1162,17 @@ if(BUILD_TESTING)
                       ARGS    "test/testinput/etkf.yaml"
                       LIBS    oops )
   endif()
+
+  ecbuild_add_test( TARGET  oops_assimilation_efso_reduction_1pe
+                    SOURCES test/assimilation/EFSOReduction.cc
+                    ARGS    "test/testinput/empty.yaml"
+                    LIBS    oops )
+
+  ecbuild_add_test( TARGET  oops_assimilation_efso_reduction
+                    MPI     4
+                    SOURCES test/assimilation/EFSOReduction.cc
+                    ARGS    "test/testinput/empty.yaml"
+                    LIBS    oops )
 
   ecbuild_add_test( TARGET  oops_assimilation_fullgmres
                     SOURCES test/assimilation/FullGMRES.cc

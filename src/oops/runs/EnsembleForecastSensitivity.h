@@ -187,12 +187,12 @@ class EnsembleForecastSensitivity : public Application {
     this->getComm().allReduceInPlace(actual.data(), actual.size(), eckit::mpi::sum());
 
     // ---- impacts ----
-    EFSOCalculator<OBS> efso(solver->omb().nobs(), terms);
+    EFSOCalculator<OBS> efso(obsdb, solver->omb(), terms, this->getComm());
     solver->computeImpact(fcPert, gradient, termOfVariable, efso, method);
 
     const auto mask = solver->assimilatedMask();
-    efso.printBlockStats(efso.computeBlockStats(solver->omb(), mask, obsConfig));
-    const std::vector<double> total = efso.totals(solver->omb(), mask);
+    efso.printBlockStats(efso.computeBlockStats(mask, obsConfig));
+    const std::vector<double> total = efso.totals(mask);
     for (size_t t = 0; t < terms.size(); ++t) {
       Log::info() << "EFSO " << terms[t] << ": sum of impacts " << total[t]
                   << ", actual change " << actual[t] << std::endl;
@@ -207,7 +207,7 @@ class EnsembleForecastSensitivity : public Application {
         }
       }
     }
-    efso.savePerObservation(solver->omb(), mask, obsdb,
+    efso.savePerObservation(mask, obsdb,
                             efsoConf.getString("output prefix", "EFSO"));
     obsdb.save();
     return 0;
