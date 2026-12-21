@@ -28,12 +28,13 @@ ObsBias::ObsBias(const ObsTable &, const eckit::Configuration & conf)
   if (conf.has("bias")) {
     bias_ = conf.getDouble("bias");
     active_ = true;
+    enkfbc_ = conf.has("enkf bc");
     oops::Log::info() << "ObsBias::ObsBias created, bias = " << bias_ << std::endl;
   }
 }
 // -----------------------------------------------------------------------------
 ObsBias::ObsBias(const ObsBias & other, const bool copy)
-  : bias_(0.0), active_(other.active_),
+  : bias_(0.0), active_(other.active_), enkfbc_(other.enkfbc_),
     geovars_(other.geovars_), hdiags_(other.hdiags_) {
   if (active_ && copy) bias_ = other.bias_;
 }

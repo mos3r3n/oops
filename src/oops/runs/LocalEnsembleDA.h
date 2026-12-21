@@ -19,6 +19,7 @@
 
 #include "eckit/config/LocalConfiguration.h"
 #include "eckit/config/YAMLConfiguration.h"
+#include "eckit/exception/Exceptions.h"
 #include "oops/assimilation/instantiateLocalEnsembleSolverFactory.h"
 #include "oops/assimilation/LocalEnsembleSolver.h"
 #include "oops/base/Departures.h"
@@ -138,6 +139,13 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
         throw eckit::BadValue("`control member` must be a single member with the same valid "
                               "times as the ensemble background", Here());
       }
+    }
+    if (useControl && fullConfig.getBool("driver.run as observer only", false)) {
+      // Observer only (often one member at a time, offline H(x)): the members are kept as they
+      // are, since the solver run reads their H(x); the control (at ensemble resolution) stands
+      // for the mean, as without recentring (with one member, H(x) of the mean is H(control)).
+      bkg_mean = StateSet_(*geometry, *ctlNative);
+    } else if (useControl) {
       // change of resolution control geometry -> ensemble geometry (model-specific)
       const StateSet_ ctlEns(*geometry, *ctlNative);
       // Variables to recentre: by default all state variables, so that every member's state,
@@ -155,9 +163,14 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
         // A change of resolution only fills the interior points of ctlEns (MPAS-JEDI sets the
         // halo to zero), so the halo part of the difference is meaningless: keep the interior
         // only (fromFieldSet copies interior points and resets the halo), as for any increment.
-        atlas::FieldSet shiftFset;
-        shift.toFieldSet(shiftFset);
-        shift.fromFieldSet(shiftFset);
+        // Models without the atlas interface (e.g. Lorenz 95, no halo) skip this step.
+        try {
+          atlas::FieldSet shiftFset;
+          shift.toFieldSet(shiftFset);
+          shift.fromFieldSet(shiftFset);
+        } catch (const eckit::NotImplemented &) {
+          if (ctlGeometry) throw;   // a change of resolution needs the halo reset
+        }
         checkFinite(shift, "recentring shift x_c^L - mean(x_b)", ctlEns[it]);
         for (size_t jj = 0; jj < nens; ++jj) ens_xx(it, jj) += shift;
       }

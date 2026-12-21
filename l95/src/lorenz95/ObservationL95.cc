@@ -46,6 +46,11 @@ void ObservationL95::simulateObs(const GomL95 & gom, ObsVec1D & ovec,
   for (size_t jj = 0; jj < gom.size(); ++jj) {
     ovec[jj] = gom[jj] + bias.value();
   }
+  if (bias.enkfBC()) {   // the bias is one constant: predictor 1 for every observation
+    ObsVec1D pred(ovec);
+    for (size_t jj = 0; jj < pred.size(); ++jj) pred[jj] = 1.0;
+    pred.save("EnKFBCPredictor0");
+  }
 }
 
 // -----------------------------------------------------------------------------

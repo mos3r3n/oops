@@ -133,8 +133,10 @@ inline Result weights(const Eigen::VectorXd & dy, const Eigen::MatrixXd & Yb,
     const double norm = std::sqrt((N - 1.0) / std::max(1.0 - w.squaredNorm(), 1.0e-12));
     Eigen::MatrixXd T = norm * es.eigenvectors() * ev.asDiagonal() *
                         es.eigenvectors().transpose();
-    if (left - beta > 1.0e-12 && static_cast<size_t>(res.steps) < rotations.size()) {
-      T = T * rotations[res.steps];   // another step follows
+    // another step follows (not after the last allowed step, whose remainder is dropped)
+    if (left - beta > 1.0e-12 && res.steps + 1 < maxSteps &&
+        static_cast<size_t>(res.steps) < rotations.size()) {
+      T = T * rotations[res.steps];
     }
     // compose with the previous steps: mean weights, perturbation transform
     wa += Wa * w;

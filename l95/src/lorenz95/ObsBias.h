@@ -55,12 +55,16 @@ class ObsBias : public util::Printable,
 
 /// Other
   const oops::Variables & requiredVars() const {return geovars_;}
+  /// "enkf bc" configured: the observation operator saves the predictor (a constant) as
+  /// EnKFBCPredictor0 for the oops EnKF bias correction
+  bool enkfBC() const {return enkfbc_;}
   const oops::ObsVariables & requiredHdiagnostics() const {return hdiags_;}
 
  private:
   void print(std::ostream &) const;
   double bias_;
   bool active_;
+  bool enkfbc_ = false;
   const oops::Variables geovars_;
   const oops::ObsVariables hdiags_;
 };

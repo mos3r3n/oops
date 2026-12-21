@@ -146,7 +146,8 @@ inline void checkConfiguration(const eckit::Configuration & config) {
     throw eckit::BadValue("local ensemble DA (solver: " + solver + "): " + msg, Here());
   };
 
-  for (const std::string & ext : {"hybrid", "scale dependent localization", "lpf"}) {
+  const std::vector<std::string> exts{"hybrid", "scale dependent localization", "lpf"};
+  for (const std::string & ext : exts) {
     if (!led.has(ext)) continue;
     if (sequential || stochastic) {
       fail("'" + ext + "' works with the Deterministic LETKF and GETKF (and LPF) only; "

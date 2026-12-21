@@ -625,7 +625,6 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::lpfTwoStageUpdate(const Increment
     ensembleUpdate(bkg_pert, ana_pert);
     return;
   }
-  const size_t nlev = lpfZlev_.size();
 
   // ---- stage 1, model space: X' (mid, bands bandMid) and the mean shifts ----
   IncrementSet_ mid(bkg_pert, true);

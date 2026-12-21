@@ -99,6 +99,7 @@ list( APPEND l95_test_input
   testinput/increment.yaml
   testinput/letkf_gsi.yaml
   testinput/letkf.yaml
+  testinput/letkf_enkfbc.yaml
   testinput/lpf.yaml
   testinput/letkf_svd.yaml
   testinput/letkf_linearobserver.yaml
@@ -248,6 +249,12 @@ list( APPEND l95_testoutput
   testoutput/makeobspert.test
   testoutput/truth.test
   testoutput/sequential_enkf.test
+  testoutput/qceff_rhf.test
+  testoutput/qceff_probit.test
+  testoutput/qceff_kde.test
+  testoutput/qceff_gamma.test
+  testoutput/lpf.test
+  testoutput/letkf_enkfbc.test
   testoutput/simplifiedl95_DRGMRESR.test
   testoutput/simplifiedl95_DRIPCG.test
   testoutput/simplifiedl95_DRPCG.test
@@ -862,6 +869,12 @@ ecbuild_add_test( TARGET oops_l95_lpf
                   ARGS testinput/lpf.yaml
                   TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
 
+# EnKF bias correction (constant predictor) with an anchor obs space
+ecbuild_add_test( TARGET oops_l95_letkf_enkfbc
+                  COMMAND l95_letkf.x
+                  ARGS testinput/letkf_enkfbc.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
 ecbuild_add_test( TARGET oops_l95_letkf_svd
                   COMMAND l95_letkf.x
                   ARGS testinput/letkf_svd.yaml
@@ -882,7 +895,7 @@ ecbuild_add_test( TARGET oops_l95_letkf_nerger_localization
                   COMMAND l95_letkf.x
                   ARGS testinput/letkf_nerger_localization.yaml
                   OMP 2
-                  TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
 
 ecbuild_add_test( TARGET test_l95_letkf_gsi
                   COMMAND l95_letkf.x
@@ -965,7 +978,7 @@ ecbuild_add_test( TARGET oops_l95_getkf_offline_hofx_one_member
 ecbuild_add_test( TARGET test_l95_sequential_enkf
                   COMMAND l95_letkf.x
                   ARGS testinput/sequential_enkf.yaml
-                  TEST_DEPENDS test_l95_makeobs3d test_l95_genenspert )
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
 
 # QCEFF with normal priors is the EAKF: same reference as the sequential EnKF test
 ecbuild_add_test( TARGET test_l95_qceff_normal

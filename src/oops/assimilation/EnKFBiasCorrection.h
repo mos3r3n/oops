@@ -113,7 +113,7 @@ bool setAnalysisVariances(C &, const I &, std::false_type) {return false;}
 ///     enkf bias correction:
 ///       anchoring: true                # default true: the assimilated observations without
 ///                                     # bias correction (anchors) are in Rs = R + H Bx H^T
-///       anchor obs spaces: [...]       # default: all obs spaces without "enkf bc"
+///       anchor obs spaces: [...]       # default: the obs spaces without "obs bias"
 ///       tile size: 1200e3              # m, default 0: H Bx H^T localized by tiles of this size
 ///                                     # (block diagonal); 0: one tile, no localization
 ///       vertical localization: true    # default true: GETKF, the members' modulated columns
@@ -163,7 +163,9 @@ class EnKFBiasCorrection {
     }
     const std::vector<eckit::LocalConfiguration> obsconfs = observersConf_.getSubConfigurations();
     ASSERT(obsconfs.size() == obspaces_.size());
+    hasObsBias_.assign(obsconfs.size(), false);
     for (size_t jj = 0; jj < obsconfs.size(); ++jj) {
+      hasObsBias_[jj] = obsconfs[jj].has("obs bias");
       if (!obsconfs[jj].has("obs bias.enkf bc")) continue;
       Space sp;
       sp.jj = jj;
@@ -309,7 +311,7 @@ class EnKFBiasCorrection {
       for (size_t k = 0; k < bk.ncoef; ++k) {
         bk.sig2(k) = (std::isfinite(buf[k]) && buf[k] != miss && buf[k] > 0.0) ? buf[k] : 0.0;
       }
-      bk.nvars = obspaces_[jj].assimvariables().size();
+      bk.nvars = numVariables(jj);
       if (bk.nvars == 0 || bk.ncoef % bk.nvars != 0) {
         throw eckit::BadValue("enkf bc: obs space " + name + ": " + std::to_string(bk.ncoef) +
                               " coefficients for " + std::to_string(bk.nvars) + " variables",
@@ -389,7 +391,7 @@ class EnKFBiasCorrection {
       for (size_t jj = 0; jj < obspaces_.size(); ++jj) {
         if (blockOf[jj] >= 0) {
           members.push_back(jj);
-        } else if (!isBC[jj] && isAnchor(obspaces_[jj].obsname())) {
+        } else if (!isBC[jj] && isAnchor(jj)) {
           members.push_back(jj);
           anchorNames.push_back(obspaces_[jj].obsname());
         }
@@ -676,11 +678,16 @@ class EnKFBiasCorrection {
 
  private:
   struct Space;
+  /// assimilated variables of obs space \p jj (coefficients are per variable); an obs space
+  /// that lists none (toy models, e.g. Lorenz 95) has one value per location
+  size_t numVariables(const size_t jj) const {
+    return std::max<size_t>(1, obspaces_[jj].assimvariables().size());
+  }
   /// number of predictors with adjustable coefficients of obs space \p sp
   size_t numPredictors(const Space & sp) const {
     const ObsAuxInc_ inc(obspaces_[sp.jj], sp.biasConf);
-    const size_t nvars = obspaces_[sp.jj].assimvariables().size();
-    ASSERT(nvars > 0 && inc.serialSize() % nvars == 0);
+    const size_t nvars = numVariables(sp.jj);
+    ASSERT(inc.serialSize() % nvars == 0);
     return inc.serialSize() / nvars;
   }
   /// db = [Bb^-1 + Q]^-1 c on the coefficients with a variance (the others are frozen or
@@ -737,9 +744,12 @@ class EnKFBiasCorrection {
     const int64_t ilon = std::min(nlon - 1, static_cast<int64_t>(std::floor(lon / (360.0 / nlon))));
     return ilat * 1000000000 + ilon;   // nlon < 1e9 for tiles >= 1 cm
   }
-  bool isAnchor(const std::string & name) const {
+  /// anchors: the obs spaces of "anchor obs spaces", by default those without "obs bias" (a
+  /// radiance with fixed coefficients is not an anchor unless listed)
+  bool isAnchor(const size_t jj) const {
     if (!anchoring_) return false;
-    if (anchorNames_.empty()) return true;
+    if (anchorNames_.empty()) return !hasObsBias_.at(jj);
+    const std::string name = obspaces_[jj].obsname();
     return std::find(anchorNames_.begin(), anchorNames_.end(), name) != anchorNames_.end();
   }
   static std::string join(const std::vector<std::string> & v) {
@@ -771,7 +781,8 @@ class EnKFBiasCorrection {
   std::shared_ptr<ObsAux_> posterior_;
   std::string source_;   ///< whose predictors are kept (empty: none kept)
   bool anchoring_ = true;                  ///< anchor observations in the joint update
-  std::vector<std::string> anchorNames_;   ///< anchor obs spaces (empty: all without bc)
+  std::vector<std::string> anchorNames_;   ///< anchor obs spaces (empty: all without obs bias)
+  std::vector<bool> hasObsBias_;           ///< the observer has an "obs bias" section
   double tileSize_ = 0.0;                  ///< tile size (m) of the localization of HBH^T
 };
 

@@ -83,3 +83,8 @@ output variance posterior:
   exp: lpf.xavar.%{member}%
   type: an
 
+
+test:
+  reference filename: testoutput/lpf.test
+  test output filename: testoutput/lpf.out
+  float relative tolerance: 5.0e-5
