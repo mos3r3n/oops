@@ -9,6 +9,7 @@
 #define LORENZ95_OBSLOCGC99_H_
 
 #include <ostream>
+#include <vector>
 
 #include "oops/util/Printable.h"
 
@@ -36,6 +37,13 @@ class ObsLocGC99 : public util::Printable {
 
   double computeLocalization(const eckit::geometry::Point3 &,
                              const eckit::geometry::Point3 &) const;
+
+  /// sparse form (local observations and their factors), at a grid point or at any location
+  bool computeLocalizationSparse(const Iterator &, std::vector<size_t> & index,
+                                 std::vector<double> & value, bool select, size_t & size) const;
+  bool computeLocalizationSparseAt(const eckit::geometry::Point3 &, std::vector<size_t> & index,
+                                   std::vector<double> & value, bool select,
+                                   size_t & size) const;
 
  private:
   void print(std::ostream &) const override;

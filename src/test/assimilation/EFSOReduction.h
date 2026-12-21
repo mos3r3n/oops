@@ -21,6 +21,7 @@
 #include "eckit/testing/Test.h"
 
 #include "oops/../test/TestEnvironment.h"
+#include "oops/assimilation/EFSOMovingLocalization.h"
 #include "oops/assimilation/EFSOReduction.h"
 #include "oops/mpi/mpi.h"
 #include "oops/runs/Test.h"
@@ -159,6 +160,36 @@ CASE("assimilation/EFSOReduction/locationLayout") {
   EXPECT_NOT(owner[0]);
   EXPECT_NOT(owner[7]);
   EXPECT_THROWS(oops::efso::locationLayout(os, 0, 7, "mock", keys.begin(), owner.begin()));
+}
+
+CASE("assimilation/EFSOReduction/movingLocalizationUpstream") {
+  using oops::efso::upstream;
+  const double r2d = 180.0 / M_PI;
+  const double arc = 10.0 * 3600.0 / oops::efso::earthRadius * r2d;   // 10 m/s for 1 h
+  // eastward wind on the equator: the point comes from the west
+  eckit::geometry::Point3 p = upstream(eckit::geometry::Point3(30.0, 0.0, 5.0), 10.0, 0.0,
+                                       3600.0);
+  EXPECT(std::abs(p[0] - (30.0 - arc)) < 1.0e-10);
+  EXPECT(std::abs(p[1]) < 1.0e-10);
+  EXPECT(p[2] == 5.0);
+  // northward wind: from the south
+  p = upstream(eckit::geometry::Point3(100.0, 0.0, 0.0), 0.0, 10.0, 3600.0);
+  EXPECT(std::abs(p[0] - 100.0) < 1.0e-10);
+  EXPECT(std::abs(p[1] + arc) < 1.0e-10);
+  // distance along the great circle = speed x time, anywhere
+  const eckit::geometry::Point3 q(250.0, 47.0, 0.0);
+  p = upstream(q, -12.0, 7.0, 10800.0);
+  const double d2r = M_PI / 180.0;
+  const double cosd = std::sin(q[1] * d2r) * std::sin(p[1] * d2r) +
+                      std::cos(q[1] * d2r) * std::cos(p[1] * d2r) * std::cos((q[0] - p[0]) * d2r);
+  EXPECT(std::abs(std::acos(cosd) * oops::efso::earthRadius - std::hypot(-12.0, 7.0) * 10800.0)
+         < 1.0e-3);
+  EXPECT(p[0] > 180.0);   // 0-360 longitudes stay in 0-360
+  // no displacement: the point itself
+  p = upstream(q, 0.0, 0.0, 10800.0);
+  EXPECT(p[0] == q[0] && p[1] == q[1]);
+  p = upstream(q, 5.0, 5.0, 0.0);
+  EXPECT(p[0] == q[0] && p[1] == q[1]);
 }
 
 CASE("assimilation/EFSOReduction/twoOwnersRefused") {

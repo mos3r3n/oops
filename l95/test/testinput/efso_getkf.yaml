@@ -35,16 +35,18 @@ local ensemble DA:
     mult: 1.0
 efso:
   method: preemptive
-  forecast ensemble:
-    members from template:
-      template:
-        date: 2010-01-02T03:00:00Z
-        filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1DT3H.l95
-      pattern: %mem%
-      nmembers: 5
-  verification state:
-    date: 2010-01-02T03:00:00Z
-    filename: Data/efso_truth.fc.2010-01-02T00:00:00Z.PT3H.l95
+  forecast:
+    ensemble:
+      members from template:
+        template:
+          date: 2010-01-02T03:00:00Z
+          filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1DT3H.l95
+        pattern: %mem%
+        nmembers: 5
+  verification:
+    state:
+      date: 2010-01-02T03:00:00Z
+      filename: Data/efso_truth.fc.2010-01-02T00:00:00Z.PT3H.l95
   norm:
     scalar: 1.0
   test sum tolerance: 1.0e-5     # sum of impacts == actual change (float rounding)

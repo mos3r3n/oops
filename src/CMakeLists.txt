@@ -50,6 +50,7 @@ list(
   oops/assimilation/EnKFBiasCorrection.h
   oops/assimilation/ETKFLinearAlgebra.cc
   oops/assimilation/EFSOCalculator.h
+  oops/assimilation/EFSOMovingLocalization.h
   oops/assimilation/EFSOReduction.h
   oops/assimilation/ETKFLinearAlgebra.h
   oops/assimilation/FGMRES.h

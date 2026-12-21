@@ -35,6 +35,16 @@ struct HasSparseObsLocalization<T, IT, std::void_t<decltype(
         std::declval<std::vector<double> &>(), true, std::declval<size_t &>()))>>
   : std::true_type {};
 
+/// MODEL::ObsLocalization has computeLocalizationSparseAt (sparse form at any location)
+template <typename T, typename = void>
+struct HasSparseObsLocalizationAt : std::false_type {};
+template <typename T>
+struct HasSparseObsLocalizationAt<T, std::void_t<decltype(
+    std::declval<const T &>().computeLocalizationSparseAt(
+        std::declval<const eckit::geometry::Point3 &>(), std::declval<std::vector<size_t> &>(),
+        std::declval<std::vector<double> &>(), true, std::declval<size_t &>()))>>
+  : std::true_type {};
+
 /// MODEL::ObsLocalization has verticalCoordinate (e.g. UFO)
 template <typename T, typename = void>
 struct HasObsVerticalCoordinate : std::false_type {};
@@ -74,11 +84,30 @@ class ObsLocalization : public util::Printable,
 
   /// Vertical coordinate of ObsVector element \p jelement for the sequential solvers (third
   /// coordinate of the observation's location); false if the localization has none
+  /// Sparse form at a model-space location (lon, lat, vertical coordinate) instead of a grid
+  /// point, e.g. the upstream point of EFSO's moving localization. False if not available.
+  bool computeLocalizationSparseAt(const eckit::geometry::Point3 & point,
+                                   std::vector<size_t> & index, std::vector<double> & value,
+                                   bool select, size_t & size) const {
+    util::Timer timer(name_, "computeLocalizationSparseAt");
+    return sparseAt(point, index, value, select, size,
+                    detail::HasSparseObsLocalizationAt<ObsLocalization_>{});
+  }
+
   bool verticalCoordinate(const size_t jelement, double & vcoord) const {
     return vertical(jelement, vcoord, detail::HasObsVerticalCoordinate<ObsLocalization_>{});
   }
 
  private:
+  bool sparseAt(const eckit::geometry::Point3 & point, std::vector<size_t> & index,
+                std::vector<double> & value, bool select, size_t & size, std::true_type) const {
+    return obsloc_->computeLocalizationSparseAt(point, index, value, select, size);
+  }
+  bool sparseAt(const eckit::geometry::Point3 &, std::vector<size_t> &, std::vector<double> &,
+                bool, size_t &, std::false_type) const {
+    return false;
+  }
+
   bool vertical(const size_t jelement, double & vcoord, std::true_type) const {
     return obsloc_->verticalCoordinate(jelement, vcoord);
   }

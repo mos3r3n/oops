@@ -79,15 +79,31 @@ class ObsLocalizations : public util::Printable,
   bool computeLocalizationSparse(const GeometryIterator_ & point, size_t jj,
                                  std::vector<size_t> & index, std::vector<double> & value,
                                  size_t & size) const {
+    return sparse(jj, index, value, size, [&](const ObsLocalization_ & ol, bool first,
+                                               size_t & sz) {
+      return ol.computeLocalizationSparse(point, index, value, first, sz);});
+  }
+  /// The same at a model-space location (lon, lat, vertical coordinate) instead of a grid
+  /// point (EFSO moving localization). False if a localization has no such form.
+  bool computeLocalizationSparse(const eckit::geometry::Point3 & point, size_t jj,
+                                 std::vector<size_t> & index, std::vector<double> & value,
+                                 size_t & size) const {
+    return sparse(jj, index, value, size, [&](const ObsLocalization_ & ol, bool first,
+                                               size_t & sz) {
+      return ol.computeLocalizationSparseAt(point, index, value, first, sz);});
+  }
+
+ private:
+  template <typename F>
+  bool sparse(size_t jj, std::vector<size_t> & index, std::vector<double> & value,
+              size_t & size, const F & compute) const {
     index.clear();
     value.clear();
     if (local_[jj].empty()) return false;
     for (size_t oli = 0; oli < local_[jj].size(); ++oli) {
       if (!local_[jj][oli]) return false;
       size_t sz = 0;
-      if (!local_[jj][oli]->computeLocalizationSparse(point, index, value, oli == 0, sz)) {
-        return false;
-      }
+      if (!compute(*local_[jj][oli], oli == 0, sz)) return false;
       if (oli == 0) {
         size = sz;
       } else if (sz != size) {
@@ -97,7 +113,6 @@ class ObsLocalizations : public util::Printable,
     return true;
   }
 
- private:
   void print(std::ostream &) const;
   std::vector< std::vector<std::unique_ptr<ObsLocalization_> >> local_;
 };

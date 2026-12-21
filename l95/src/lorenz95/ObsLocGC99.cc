@@ -60,6 +60,52 @@ double ObsLocGC99::computeLocalization(const eckit::geometry::Point3 & point1,
 
 // -----------------------------------------------------------------------------
 
+bool ObsLocGC99::computeLocalizationSparse(const Iterator & iterator, std::vector<size_t> & index,
+                                           std::vector<double> & value, bool select,
+                                           size_t & size) const {
+  return computeLocalizationSparseAt(*iterator, index, value, select, size);
+}
+
+// -----------------------------------------------------------------------------
+
+bool ObsLocGC99::computeLocalizationSparseAt(const eckit::geometry::Point3 & center,
+                                             std::vector<size_t> & index,
+                                             std::vector<double> & value, bool select,
+                                             size_t & size) const {
+  const std::vector<double> locations = obsdb_.locations();
+  size = obsdb_.nobs();
+  double x = std::fmod(center[0], 1.0);   // periodic domain [0, 1)
+  if (x < 0.0) x += 1.0;
+  const eckit::geometry::Point3 centre(x, center[1], center[2]);
+  if (select) {
+    index.clear();
+    value.clear();
+    for (size_t ii = 0; ii < size; ++ii) {
+      double curdist = std::abs(centre[0] - locations[ii]);
+      curdist = std::min(curdist, 1. - curdist);
+      if (curdist < rscale_) {
+        index.push_back(ii);
+        value.push_back(oops::gc99(curdist / rscale_));
+      }
+    }
+  } else {   // filter the previous localizations' list, as the dense form multiplies
+    size_t kept = 0;
+    for (size_t jj = 0; jj < index.size(); ++jj) {
+      double curdist = std::abs(centre[0] - locations[index[jj]]);
+      curdist = std::min(curdist, 1. - curdist);
+      if (curdist >= rscale_) continue;
+      index[kept] = index[jj];
+      value[kept] = value[jj] * oops::gc99(curdist / rscale_);
+      ++kept;
+    }
+    index.resize(kept);
+    value.resize(kept);
+  }
+  return true;
+}
+
+// -----------------------------------------------------------------------------
+
 void ObsLocGC99::print(std::ostream & os) const {
   os << "Gaspari-Cohn localization with lengthscale=" << rscale_;
 }

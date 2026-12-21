@@ -25,6 +25,7 @@
 #include "eckit/exception/Exceptions.h"
 #include "eckit/mpi/Comm.h"
 #include "oops/assimilation/EFSOCalculator.h"
+#include "oops/assimilation/EFSOMovingLocalization.h"
 #include "oops/assimilation/EnKFBiasCorrection.h"
 #include "oops/assimilation/LocalEnsembleDAConfig.h"
 #include "oops/assimilation/LocalObservations.h"
@@ -227,9 +228,13 @@ class LocalEnsembleSolver {
   /// background members for method "preemptive", from the analysis members for "ensemble".
   /// \p gradient is (1/2) C (e_a + e_b); \p termOfVariable gives the EFSO term (index into
   /// efso.terms()) of each increment variable; variables not listed are left out.
+  /// \p moving (if active): moving localization, the local observations of each grid point
+  /// are those of its upstream point (needs sparse localization at any location).
   void computeImpact(const IncrementSet_ & fcPert, const Increment_ & gradient,
                      const std::map<std::string, std::size_t> & termOfVariable,
-                     EFSOCalculator<OBS> & efso, const std::string & method);
+                     EFSOCalculator<OBS> & efso, const std::string & method,
+                     const efso::MovingLocalization<MODEL> & moving =
+                         efso::MovingLocalization<MODEL>());
 
   /// \brief Method "ensemble": reads the analysis members' H(x) (groups <prefix><i>).
   void readPosteriorHofX(const std::string & prefix, size_t nens);
@@ -307,11 +312,13 @@ class LocalEnsembleSolver {
   /// \p used (null: all) and to the assimilated observations: serial indices per obs space
   /// (increasing) and their localization factors. Sparse localization where the obs space's
   /// localizations have it (and "sparse localization" is on), else the dense form for that
-  /// obs space.
+  /// obs space. \p centre (EFSO moving localization): localize around this location instead
+  /// of the grid point, sparse form only.
   void localObservations(const GeometryIterator_ & i, const ObsLocalizations_ & loc,
                          const std::vector<bool> * used,
                          std::vector<std::vector<size_t>> & idx,
-                         std::vector<std::vector<double>> & rho);
+                         std::vector<std::vector<double>> & rho,
+                         const eckit::geometry::Point3 * centre = nullptr);
   /// y - H(x) and the inverse variances times \p rhoR (R-localization) on \p idx
   LocalObservations gatherLocal(const std::vector<std::vector<size_t>> & idx,
                                 const std::vector<std::vector<double>> & rhoR) const;
@@ -706,7 +713,8 @@ void LocalEnsembleSolver<MODEL, OBS>::localObservations(const GeometryIterator_ 
                                                         const ObsLocalizations_ & loc,
                                                         const std::vector<bool> * used,
                                                         std::vector<std::vector<size_t>> & idx,
-                                                        std::vector<std::vector<double>> & rho) {
+                                                        std::vector<std::vector<double>> & rho,
+                                                        const eckit::geometry::Point3 * centre) {
   const double miss = util::missingValue<double>();
   const size_t nspaces = obspaces_.size();
   ASSERT(ombSerial_.size() == nspaces);
@@ -721,7 +729,15 @@ void LocalEnsembleSolver<MODEL, OBS>::localObservations(const GeometryIterator_ 
     const std::vector<double> & ivar = ivarSerial_[jj];
     auto assimilated = [&](size_t n) {return ivar[n] != miss && omb[n] != miss;};
     size_t size = 0;
-    if (sparseLoc_ && loc.computeLocalizationSparse(i, jj, index, value, size)) {
+    const bool sparse = centre ? loc.computeLocalizationSparse(*centre, jj, index, value, size)
+                               : (sparseLoc_ && loc.computeLocalizationSparse(i, jj, index,
+                                                                             value, size));
+    if (centre && !sparse) {
+      throw eckit::NotImplemented("EFSO moving localization: the localizations of obs space " +
+                                  obspaces_[jj].obsname() + " have no sparse form at a "
+                                  "location", Here());
+    }
+    if (sparse) {
       if (size != omb.size()) {
         throw eckit::BadValue("sparse localization: obs space " + obspaces_[jj].obsname() +
                               " has " + std::to_string(omb.size()) + " values, the "
@@ -1188,7 +1204,8 @@ template <typename MODEL, typename OBS>
 void LocalEnsembleSolver<MODEL, OBS>::computeImpact(
     const IncrementSet_ & fcPert, const Increment_ & gradient,
     const std::map<std::string, std::size_t> & termOfVariable,
-    EFSOCalculator<OBS> & efso, const std::string & method) {
+    EFSOCalculator<OBS> & efso, const std::string & method,
+    const efso::MovingLocalization<MODEL> & moving) {
   util::Timer timer(classname(), "computeImpact");
   this->checkImpactSupported(method);
   this->checkObsSpaceFinite();
@@ -1196,14 +1213,31 @@ void LocalEnsembleSolver<MODEL, OBS>::computeImpact(
     throw eckit::UserError("EFSO method 'ensemble' needs readPosteriorHofX first", Here());
   }
   const std::size_t nterm = efso.terms().size();
+  if (moving.active() && !(sparseLoc_ && !useNergerRegulation_ &&
+                            this->sparseLocalUpdateAvailable())) {
+    throw eckit::NotImplemented("EFSO moving localization needs 'sparse localization: true' "
+                                "(and no Nerger regulation)", Here());
+  }
   if (sparseLoc_ && !useNergerRegulation_ && this->sparseLocalUpdateAvailable()) {
     // the local observations exactly as measurementUpdate takes them: sparse localization
-    // and the same local observation selection
+    // and the same local observation selection; with moving localization, those of the
+    // upstream point
     prepareLocalObservations();
     std::vector<std::vector<size_t>> idx;
     std::vector<std::vector<double>> rho;
+    double maxShift = 0.0, sumShift = 0.0;
+    size_t npoints = 0;
     for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
-      localObservations(i, this->obsloc(), nullptr, idx, rho);
+      if (moving.active()) {
+        double shift = 0.0;
+        const eckit::geometry::Point3 centre = moving.centre(i, shift);
+        maxShift = std::max(maxShift, shift);
+        sumShift += shift;
+        ++npoints;
+        localObservations(i, this->obsloc(), nullptr, idx, rho, &centre);
+      } else {
+        localObservations(i, this->obsloc(), nullptr, idx, rho);
+      }
       LocalObservations lo = gatherLocal(idx, rho);
       std::vector<size_t> keep;
       selectLocal(lo, keep, false);
@@ -1212,6 +1246,16 @@ void LocalEnsembleSolver<MODEL, OBS>::computeImpact(
       const Eigen::MatrixXd contribution =
           this->localImpact(lo.dy, LocalDiagonalR(lo.invVar), lo.idx, fcPert, g, i, method);
       efso.accumulate(lo.idx, contribution);
+    }
+    if (moving.active()) {
+      const eckit::mpi::Comm & comm = geometry_.getComm();
+      comm.allReduceInPlace(maxShift, eckit::mpi::max());
+      comm.allReduceInPlace(sumShift, eckit::mpi::sum());
+      comm.allReduceInPlace(npoints, eckit::mpi::sum());
+      Log::info() << "EFSO moving localization: displacement mean "
+                  << (npoints ? sumShift / npoints : 0.0) / 1000.0 << " km, max "
+                  << maxShift / 1000.0 << " km (the observation halo must cover the "
+                  << "localization radius plus the displacement)" << std::endl;
     }
   } else {
     if (!selCriterion_.empty()) {
