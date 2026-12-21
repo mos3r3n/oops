@@ -1,0 +1,20 @@
+# Real 3-h forecast from the LETKF analysis mean (preemptive_letkf0_da.yaml, the LETKF of letkf.yaml), to compare the preemptive
+# forecast with.
+geometry:
+  resol: 40
+model:
+  f: 8.0
+  name: L95
+  tstep: PT1H30M
+forecast length: PT3H
+initial condition:
+  date: 2010-01-02T00:00:00Z
+  filename: Data/preemptive_letkf0_da.000.an.2010-01-02T00:00:00Z.l95
+output:
+  datadir: Data
+  date: 2010-01-02T00:00:00Z
+  exp: preemptive_letkf_mean
+  frequency: PT3H
+  type: fc
+test:
+  reference filename: testoutput/preemptive_fc_from_analysis.test

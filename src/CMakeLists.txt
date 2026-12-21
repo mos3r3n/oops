@@ -92,8 +92,10 @@ list(
   oops/assimilation/MinimizerUtils.h
   oops/assimilation/MINRES.h
   oops/assimilation/MINRESMinimizer.h
+  oops/assimilation/ObsPatchGeometry.h
   oops/assimilation/PCG.h
   oops/assimilation/PCGMinimizer.h
+  oops/assimilation/PreemptiveUpdate.h
   oops/assimilation/PFF.h
   oops/assimilation/PLanczos.h
   oops/assimilation/PLanczosMinimizer.h
@@ -355,6 +357,7 @@ list(
   oops/runs/HybridGain.h
   oops/runs/InterpolateStateBetweenModels.h
   oops/runs/LocalEnsembleDA.h
+  oops/runs/PreemptiveForecast.h
   oops/runs/Run.cc
   oops/runs/Run.h
   oops/runs/SqrtOfVertLoc.h

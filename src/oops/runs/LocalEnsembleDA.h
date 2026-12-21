@@ -22,6 +22,7 @@
 #include "eckit/exception/Exceptions.h"
 #include "oops/assimilation/instantiateLocalEnsembleSolverFactory.h"
 #include "oops/assimilation/LocalEnsembleSolver.h"
+#include "oops/assimilation/ObsPatchGeometry.h"
 #include "oops/base/Departures.h"
 #include "oops/base/Geometry.h"
 #include "oops/base/Increment.h"
@@ -99,7 +100,7 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
     // if any of the obs. spaces uses Halo distribution it will need to know the geometry
     // of the local grid on this PE
     if (fullConfig.getBool("driver.update obs config with geometry info", true))
-        updateConfigWithPatchGeometry(*geometry, obsConfig);
+        updateObsConfigWithPatchGeometry(*geometry, obsConfig);
 
     // Setup observations
     const eckit::mpi::Comm & time = oops::mpi::myself();
@@ -556,77 +557,6 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
  private:
   std::string appname() const override {
     return "oops::LocalEnsembleDA<" + MODEL::name() + ", " + OBS::name() + ">";
-  }
-
-  void calculate_patchCenter(const Geometry_ & geometry, std::vector<double> & patchCenter) const {
-    eckit::geometry::Point3 gptmp3;
-    const double deg2rad = 3.14159265/180.0;
-
-    // compute patch center.
-    // Convert from spherical lat-lon coordinates to Cartesian x,y,z coordinate frame
-    // Calculate the mean xyz position,
-    // and then convert this mean position back to spherical lat-lon,
-    // and use this mean lat-lon as patch center.
-    double alat = 0.0;
-    double alon = 0.0;
-    double xmean = 0.0;
-    double ymean = 0.0;
-    double zmean = 0.0;
-    int n = 0;
-    for (GeometryIterator_ i = geometry.begin(); i != geometry.end(); ++i) {
-      gptmp3 = *i;
-      alon = gptmp3[0]*deg2rad;
-      alat = gptmp3[1]*deg2rad;
-      xmean += cos(alat)*cos(alon);
-      ymean += cos(alat)*sin(alon);
-      zmean += sin(alat);
-      ++n;
-    }
-    xmean = xmean/static_cast<double>(n);
-    ymean = ymean/static_cast<double>(n);
-    zmean = zmean/static_cast<double>(n);
-
-    double rmean = sqrt(xmean*xmean + ymean*ymean);
-    patchCenter[0] = atan2(ymean, xmean)/deg2rad;
-    patchCenter[1] = atan2(zmean, rmean)/deg2rad;
-  }
-
-  void updateConfigWithPatchGeometry(const Geometry_ & geometry,
-                                     eckit::LocalConfiguration & obsConfig) const {
-    std::vector<double> patchCenter(2, 0.0);
-    double patchRadius = 0.0;
-
-    eckit::geometry::Point2 gptmp;
-    const double radius_earth = 6.371e6;
-
-    // Calculate region's patch center.
-    calculate_patchCenter(geometry, patchCenter);
-
-    // compute radius
-    eckit::geometry::Point2 center(patchCenter[0], patchCenter[1]);
-    for (GeometryIterator_ i = geometry.begin(); i != geometry.end(); ++i) {
-      gptmp[0] = (*i)[0];
-      gptmp[1] = (*i)[1];
-      double dist = eckit::geometry::Sphere::distance(radius_earth, center, gptmp);
-      patchRadius = fmax(patchRadius, dist);
-    }
-
-    // update observations configs with information on patch center and radius
-    std::vector<eckit::LocalConfiguration> obsConfigs = obsConfig.getSubConfigurations();
-
-    if (obsConfigs.size() > 0) {
-      for (auto & conf : obsConfigs) {
-        conf.set("obs space.distribution.center", patchCenter);
-        conf.set("obs space.distribution.radius", patchRadius);
-      }
-
-      eckit::LocalConfiguration tmp;
-      tmp.set("observers", obsConfigs);
-      obsConfig = tmp.getSubConfiguration("observers");
-    } else {
-      obsConfig.set("obs space.distribution.center", patchCenter);
-      obsConfig.set("obs space.distribution.radius", patchRadius);
-    }
   }
 
   /// Dual resolution diagnostics: log the norm of \p dx and stop with the per-variable

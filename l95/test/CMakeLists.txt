@@ -137,6 +137,12 @@ list( APPEND l95_test_input
   testinput/obsoperator.yaml
   testinput/obsspace.yaml
   testinput/obsvector.yaml
+  testinput/preemptive_fc_from_analysis.yaml
+  testinput/preemptive_getkf0.yaml
+  testinput/preemptive_getkf0_da.yaml
+  testinput/preemptive_letkf.yaml
+  testinput/preemptive_letkf0.yaml
+  testinput/preemptive_letkf0_da.yaml
   testinput/pseudomodel.yaml
   testinput/pseudomodel_state4d.yaml
   testinput/qceff_gamma.yaml
@@ -261,6 +267,10 @@ list( APPEND l95_testoutput
   testoutput/makeobs4d12h.test
   testoutput/makeobsbias.test
   testoutput/makeobspert.test
+  testoutput/preemptive_fc_from_analysis.test
+  testoutput/preemptive_getkf0.test
+  testoutput/preemptive_letkf.test
+  testoutput/preemptive_letkf0.test
   testoutput/truth.test
   testoutput/sequential_enkf.test
   testoutput/qceff_rhf.test
@@ -917,6 +927,54 @@ ecbuild_add_test( TARGET oops_l95_efso_getkf
                   COMMAND l95_efso.x
                   ARGS testinput/efso_getkf.yaml
                   TEST_DEPENDS oops_l95_efso_getkf_observer oops_l95_efso_truth )
+
+# Preemptive forecast: the LETKF/GETKF update applied to forecasts from the background
+# members. Lead time 0 must give the analysis of the same assimilation, to the last digit
+# written (the files are compared).
+ecbuild_add_test( TARGET oops_l95_preemptive_letkf0_da
+                  COMMAND l95_letkf.x
+                  ARGS testinput/preemptive_letkf0_da.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+ecbuild_add_test( TARGET oops_l95_preemptive_letkf0
+                  COMMAND l95_preemptive.x
+                  ARGS testinput/preemptive_letkf0.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+ecbuild_add_test( TARGET oops_l95_preemptive_letkf0_compare
+                  TYPE SCRIPT
+                  COMMAND bash
+                  ARGS ${CMAKE_CURRENT_SOURCE_DIR}/compare_files.sh Data/preemptive_letkf0_da
+                       Data/preemptive_letkf0 .an.2010-01-02T00:00:00Z.l95 000 001 002 003 004 005
+                  TEST_DEPENDS oops_l95_preemptive_letkf0_da oops_l95_preemptive_letkf0 )
+
+ecbuild_add_test( TARGET oops_l95_preemptive_getkf0_da
+                  COMMAND l95_letkf.x
+                  ARGS testinput/preemptive_getkf0_da.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+ecbuild_add_test( TARGET oops_l95_preemptive_getkf0
+                  COMMAND l95_preemptive.x
+                  ARGS testinput/preemptive_getkf0.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+ecbuild_add_test( TARGET oops_l95_preemptive_getkf0_compare
+                  TYPE SCRIPT
+                  COMMAND bash
+                  ARGS ${CMAKE_CURRENT_SOURCE_DIR}/compare_files.sh Data/preemptive_getkf0_da
+                       Data/preemptive_getkf0 .an.2010-01-02T00:00:00Z.l95 001 002 003 004 005
+                  TEST_DEPENDS oops_l95_preemptive_getkf0_da oops_l95_preemptive_getkf0 )
+
+ecbuild_add_test( TARGET oops_l95_preemptive_fc_from_analysis
+                  COMMAND l95_forecast.x
+                  ARGS testinput/preemptive_fc_from_analysis.yaml
+                  TEST_DEPENDS oops_l95_preemptive_letkf0_da )
+
+ecbuild_add_test( TARGET oops_l95_preemptive_letkf
+                  COMMAND l95_preemptive.x
+                  ARGS testinput/preemptive_letkf.yaml
+                  TEST_DEPENDS oops_l95_preemptive_letkf0_da oops_l95_efso_truth
+                               oops_l95_preemptive_fc_from_analysis )
 
 # local particle filter in the LETKF framework (LNETF transform, tempering, hybrid with LETKF)
 ecbuild_add_test( TARGET oops_l95_lpf

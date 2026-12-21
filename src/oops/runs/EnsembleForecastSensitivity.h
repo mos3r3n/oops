@@ -25,6 +25,8 @@
 #include "oops/assimilation/EFSOMovingLocalization.h"
 #include "oops/assimilation/instantiateLocalEnsembleSolverFactory.h"
 #include "oops/assimilation/LocalEnsembleSolver.h"
+#include "oops/assimilation/ObsPatchGeometry.h"
+#include "oops/assimilation/PreemptiveUpdate.h"
 #include "oops/base/Geometry.h"
 #include "oops/base/Increment.h"
 #include "oops/base/IncrementSet.h"
@@ -213,8 +215,12 @@ class EnsembleForecastSensitivity : public Application {
 
     // ---- observations at the analysis time ----
     const util::TimeWindow timeWindow(fullConfig.getSubConfiguration("time window"));
-    const eckit::LocalConfiguration obsConfig =
+    eckit::LocalConfiguration obsConfig =
         fullConfig.getSubConfiguration("observations").getSubConfiguration("observers");
+    // Halo distribution: the patch of this task's grid points, as in the assimilation
+    if (fullConfig.getBool("driver.update obs config with geometry info", true)) {
+      updateObsConfigWithPatchGeometry(geometry, obsConfig);
+    }
     const eckit::mpi::Comm & time = oops::mpi::myself();
     ObsSpaces_ obsdb(obsConfig, this->getComm(), timeWindow, time);
 
@@ -238,6 +244,9 @@ class EnsembleForecastSensitivity : public Application {
     if (method == "ensemble") {
       solver->readPosteriorHofX(params.posteriorHofxPrefix.value(), nens);
     }
+    // EnKF bias correction: the innovations and observation errors of the update, as in the
+    // assimilation (nothing without "obs bias.enkf bc")
+    solver->enkfBiasCorrection();
 
     // ---- forecasts valid at the verification time ----
     const EFSOForecastParameters & fcParams = params.forecast.value();
@@ -265,10 +274,10 @@ class EnsembleForecastSensitivity : public Application {
     std::unique_ptr<State_> xfa;
     if (method == "preemptive") {
       // the solver's weights applied to the forecast perturbations (preemptive forecast)
-      IncrementSet_ anaPert(geometry, incvars, fc.times(), fc.commTime(), members);
-      solver->measurementUpdate(fcPert, anaPert);
+      std::unique_ptr<IncrementSet_> anaPert;
+      preemptive::update(*solver, geometry, fcPert, incvars, anaPert);
       xfa = std::make_unique<State_>(xfb);
-      *xfa += anaPert.ens_mean()[0];
+      *xfa += anaPert->ens_mean()[0];
       Log::info() << "EFSO: forecast from the analysis formed with the solver's weights"
                   << std::endl;
     } else if (xfaReal) {

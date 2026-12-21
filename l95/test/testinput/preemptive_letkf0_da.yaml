@@ -1,0 +1,48 @@
+# The LETKF of letkf.yaml, written to its own files for oops_l95_preemptive_letkf0_compare.
+time window:
+  begin: 2010-01-01T21:00:00Z
+  length: PT6H
+
+geometry:
+  resol: 40
+
+# use 3D for middle of the window
+background:
+  members from template:
+    template:
+      date: &date 2010-01-02T00:00:00Z
+      filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+    pattern: %mem%
+    nmembers: 5
+
+observations:
+  observers:
+  - obs error:
+      covariance model: diagonal
+    obs localizations:
+      - lengthscale: .1
+    obs space:
+      obsdatain:
+        obsfile: Data/truth3d.2010-01-02T00:00:00Z.obt
+      obsdataout:
+        obsfile: Data/preemptive_letkf0_da.2010-01-02T00:00:00Z.obt
+    obs operator: {}
+
+driver:
+  save posterior mean: true
+  do posterior observer: false
+  update obs config with geometry info: false
+
+local ensemble DA:
+  solver: Deterministic LETKF
+  inflation:
+    rtps: 0.5
+    rtpp: 0.5
+    mult: 1.1
+
+output:
+  datadir: Data
+  date: *date
+  exp: preemptive_letkf0_da.%{member}%
+  type: an
+

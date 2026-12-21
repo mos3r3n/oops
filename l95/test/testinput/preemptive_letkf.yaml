@@ -1,0 +1,74 @@
+# Preemptive forecasts of the LETKF of letkf.yaml (preemptive_letkf0_da.yaml), H(x) read from its obs file: the 3-h
+# forecasts from the background members updated with the analysis weights, verified against
+# the truth and compared with the real forecast from the analysis mean; then lead time 0
+# again (a second update with the same solver).
+time window:
+  begin: 2010-01-01T21:00:00Z
+  length: PT6H
+
+geometry:
+  resol: 40
+
+background:
+  members from template:
+    template:
+      date: 2010-01-02T00:00:00Z
+      filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+    pattern: %mem%
+    nmembers: 5
+
+observations:
+  observers:
+  - obs error:
+      covariance model: diagonal
+    obs localizations:
+      - lengthscale: .1
+    obs space:
+      obsdatain:          # written by preemptive_letkf0_da.yaml: hofx0_<i>, EffectiveError0
+        obsfile: Data/preemptive_letkf0_da.2010-01-02T00:00:00Z.obt
+      obsdataout:
+        obsfile: Data/preemptive_letkf.2010-01-02T00:00:00Z.obt
+    obs operator: {}
+
+driver:
+  update obs config with geometry info: false
+
+local ensemble DA:
+  solver: Deterministic LETKF
+  inflation:
+    rtps: 0.5
+    rtpp: 0.5
+    mult: 1.1
+
+preemptive:
+  forecasts:
+  - ensemble:
+      members from template:
+        template:
+          date: 2010-01-02T03:00:00Z
+          filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1DT3H.l95
+        pattern: %mem%
+        nmembers: 5
+    verification:
+      date: 2010-01-02T03:00:00Z
+      filename: Data/efso_truth.fc.2010-01-02T00:00:00Z.PT3H.l95
+    from analysis:
+      date: 2010-01-02T03:00:00Z
+      filename: Data/preemptive_letkf_mean.fc.2010-01-02T00:00:00Z.PT3H.l95
+    output:
+      mean:
+        datadir: Data
+        date: 2010-01-02T03:00:00Z
+        exp: preemptive_letkf.%{member}%
+        type: fc
+  - ensemble:
+      members from template:
+        template:
+          date: 2010-01-02T00:00:00Z
+          filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+        pattern: %mem%
+        nmembers: 5
+
+test:
+  reference filename: testoutput/preemptive_letkf.test
+  float relative tolerance: 1.0e-4
