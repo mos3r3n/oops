@@ -1,0 +1,19 @@
+# Truth 3 h after the LETKF analysis time, to verify the EFSO forecasts against.
+geometry:
+  resol: 40
+model:
+  f: 8.0
+  name: L95
+  tstep: PT1H30M
+forecast length: PT3H
+initial condition:
+  date: 2010-01-02T00:00:00Z
+  filename: Data/truth.fc.2010-01-01T00:00:00Z.P1D.l95
+output:
+  datadir: Data
+  date: 2010-01-02T00:00:00Z
+  exp: efso_truth
+  frequency: PT3H
+  type: fc
+test:
+  reference filename: testoutput/efso_truth.test

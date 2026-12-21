@@ -24,6 +24,7 @@
 #include "eckit/config/LocalConfiguration.h"
 #include "eckit/exception/Exceptions.h"
 #include "eckit/mpi/Comm.h"
+#include "oops/assimilation/EFSOCalculator.h"
 #include "oops/assimilation/EnKFBiasCorrection.h"
 #include "oops/assimilation/LocalEnsembleDAConfig.h"
 #include "oops/assimilation/LocalObservations.h"
@@ -33,6 +34,7 @@
 #include "oops/base/Geometry.h"
 #include "oops/base/IncrementSet.h"
 #include "oops/base/LinearModel.h"
+#include "oops/base/LocalIncrement.h"
 #include "oops/base/Model.h"
 #include "oops/base/ObsAuxControls.h"
 #include "oops/base/ObsEnsemble.h"
@@ -53,6 +55,7 @@
 #include "oops/util/abor1_cpp.h"
 #include "oops/util/Logger.h"
 #include "oops/util/missingValues.h"
+#include "oops/util/Timer.h"
 
 namespace oops {
   class Variables;
@@ -208,6 +211,43 @@ class LocalEnsembleSolver {
 
   /// accessor to obs localizations
   const ObsLocalizations_ & obsloc() const {return *obsloc_;}
+
+  // ---- ensemble forecast sensitivity to observations (EnsembleForecastSensitivity) ----
+
+  /// \brief Stops with a message if this solver, as configured, has no EFSO.
+  virtual void checkImpactSupported(const std::string & method) const {
+    throw eckit::NotImplemented("EFSO is implemented for the deterministic LETKF and GETKF "
+                                "only", Here());
+  }
+
+  /// \brief EFSO: impact of every assimilated observation on a forecast-error norm.
+  /// \details Loops over the grid points as measurementUpdate does, with the same observation
+  /// localization (and Nerger regulation), and adds the impacts of the local observations to
+  /// \p efso. \p fcPert holds the forecast perturbations at the verification time: from the
+  /// background members for method "preemptive", from the analysis members for "ensemble".
+  /// \p gradient is (1/2) C (e_a + e_b); \p termOfVariable gives the EFSO term (index into
+  /// efso.terms()) of each increment variable; variables not listed are left out.
+  void computeImpact(const IncrementSet_ & fcPert, const Increment_ & gradient,
+                     const std::map<std::string, std::size_t> & termOfVariable,
+                     EFSOCalculator<OBS> & efso, const std::string & method);
+
+  /// \brief Method "ensemble": reads the analysis members' H(x) (groups <prefix><i>).
+  void readPosteriorHofX(const std::string & prefix, size_t nens);
+
+  /// \brief A gradient increment at grid point \p i, split by term: (nval x nterm), zero
+  /// outside each term. Rows follow the layout of Increment::getLocal(i).
+  Eigen::MatrixXd localGradient(const Increment_ & gradient, const GeometryIterator_ & i,
+                                const std::map<std::string, std::size_t> & termOfVariable,
+                                std::size_t nterm) const;
+
+  /// \brief obs - mean(H(x)) and the mask of the assimilated observations.
+  const Departures_ & omb() const {return omb_;}
+  Departures_ assimilatedMask() const {
+    Departures_ mask(obspaces_);
+    mask.ones();
+    applyAssimilatedMask(mask);
+    return mask;
+  }
   bool useLinearObserver() const { return useLinearObserver_; }
   bool useControl() const { return useControl_; }
 
@@ -316,6 +356,18 @@ class LocalEnsembleSolver {
   /// Apply the assimilated mask to a departures vector \p dep - missing values
   /// in the mask will become missing in the departures.
   void applyAssimilatedMask(Departures_ & dep) const { dep.mask(*invVarR_); }
+
+  /// EFSO contributions (nloc x nterm) of the local observations at grid point \p i, given the
+  /// local departures, localized R, local mask, the forecast perturbations and the local
+  /// gradient (localGradient). Solvers with EFSO override this.
+  virtual Eigen::MatrixXd localImpact(const Eigen::VectorXd &, const ObsErrors_ &,
+                                      const Departures_ &, const IncrementSet_ &,
+                                      const Eigen::MatrixXd &, const GeometryIterator_ &,
+                                      const std::string &) {
+    throw eckit::NotImplemented("EFSO is not implemented for this local ensemble solver",
+                                Here());
+  }
+  std::unique_ptr<DeparturesEnsemble_> Ya_;   ///< EFSO "ensemble": analysis perts in obs space
   /// Apply the assimilated mask to a observations vector \p obs - missing
   /// values in the mask will become missing in the observations.
   void applyAssimilatedMask(Observations_ & obs) const {
@@ -1122,6 +1174,84 @@ Observations<OBS> LocalEnsembleSolver<MODEL, OBS>::computeControlInnovations(
   // localization vector that has the assimilated mask applied)
   return ycontrol;
 }
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void LocalEnsembleSolver<MODEL, OBS>::computeImpact(
+    const IncrementSet_ & fcPert, const Increment_ & gradient,
+    const std::map<std::string, std::size_t> & termOfVariable,
+    EFSOCalculator<OBS> & efso, const std::string & method) {
+  util::Timer timer(classname(), "computeImpact");
+  this->checkImpactSupported(method);
+  this->checkObsSpaceFinite();
+  if (method == "ensemble" && !Ya_) {
+    throw eckit::UserError("EFSO method 'ensemble' needs readPosteriorHofX first", Here());
+  }
+  for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
+    // the local observations and their localization, as in measurementUpdate
+    Departures_ locvector(this->obspaces_);
+    locvector.ones();
+    this->obsloc().computeLocalization(i, locvector);
+    this->applyAssimilatedMask(locvector);
+    const Eigen::VectorXd local_omb_vec = this->omb_.packEigen(locvector);
+    if (local_omb_vec.size() == 0) continue;
+    if (useNergerRegulation_) {
+      const Departures_ localizationMask(locvector);
+      const Departures_ nergerBeta = this->computeNergerLocalR(locvector);
+      locvector /= nergerBeta;
+      locvector.mask(localizationMask);
+    }
+    R_->localize(locvector);
+    const Eigen::MatrixXd g = this->localGradient(gradient, i, termOfVariable,
+                                                  efso.terms().size());
+    const Eigen::MatrixXd contribution =
+        this->localImpact(local_omb_vec, *R_, locvector, fcPert, g, i, method);
+    efso.accumulate(this->omb_, locvector, contribution);
+  }
+  efso.finalize(geometry_.getComm());
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void LocalEnsembleSolver<MODEL, OBS>::readPosteriorHofX(const std::string & prefix,
+                                                        size_t nens) {
+  ObsEnsemble_ obsens(obspaces_, nens);
+  for (size_t jj = 0; jj < nens; ++jj) obsens[jj].read(prefix + std::to_string(jj + 1));
+  const Observations_ mean = obsens.mean();
+  Ya_ = std::make_unique<DeparturesEnsemble_>(obspaces_, nens);
+  for (size_t jj = 0; jj < nens; ++jj) {
+    Departures_ tmp = obsens[jj] - mean;
+    applyAssimilatedMask(tmp);
+    Ya_->setData(jj, tmp);
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+Eigen::MatrixXd LocalEnsembleSolver<MODEL, OBS>::localGradient(
+    const Increment_ & gradient, const GeometryIterator_ & i,
+    const std::map<std::string, std::size_t> & termOfVariable, std::size_t nterm) const {
+  const LocalIncrement local = gradient.getLocal(i);
+  const std::vector<double> & vals = local.getVals();
+  const Variables & vars = local.getVars();
+  // values per variable: one each (3D iterator) or the variable's levels (2D iterator)
+  std::vector<size_t> sizes(vars.size(), 1);
+  if (vals.size() != vars.size()) sizes = geometry_.variableSizes(vars);
+  Eigen::MatrixXd g = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(vals.size()),
+                                            static_cast<Eigen::Index>(nterm));
+  size_t row = 0;
+  for (size_t jv = 0; jv < vars.size(); ++jv) {
+    const auto term = termOfVariable.find(vars[jv].name());
+    for (size_t jl = 0; jl < sizes[jv]; ++jl, ++row) {
+      if (term != termOfVariable.end()) g(row, term->second) = vals[row];
+    }
+  }
+  ASSERT(row == vals.size());
+  return g;
+}
+
 // -----------------------------------------------------------------------------
 
 template <typename MODEL, typename OBS>

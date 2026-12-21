@@ -200,7 +200,63 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   void measurementUpdate(const IncrementSet_ &, IncrementSet_ &) override;
   using LocalEnsembleSolver<MODEL, OBS>::measurementUpdate;
 
+  /// EFSO with the solver's own Pa: the plain LETKF (members) and GETKF (modulated members)
+  void checkImpactSupported(const std::string & method) const override {
+    if (augmentedConfigured() || lpf_ || this->doCrossValidation) {
+      throw eckit::NotImplemented("EFSO: not with 'hybrid', 'scale dependent localization', "
+                                  "'lpf' or 'cross validation'", Here());
+    }
+    if (method == "ensemble" && !vertloc_.identity()) {
+      throw eckit::NotImplemented("EFSO method 'ensemble' is for the LETKF; use 'preemptive' "
+                                  "with the GETKF", Here());
+    }
+    if (method != "preemptive" && method != "ensemble") {
+      throw eckit::BadValue("EFSO method must be 'preemptive' or 'ensemble': " + method, Here());
+    }
+  }
+
  protected:
+  /// EFSO contributions of the local observations at grid point \p i:
+  ///  "preemptive": dy^T rho R^-1 HZ Pa Z^T g, Pa = [HZ^T rho R^-1 HZ + (N-1)/infl I]^-1 the
+  ///                solver's own matrix, with the columns Z of the update (the members for the
+  ///                LETKF, the modulated members for the GETKF): the impacts add up to the
+  ///                change of the norm of the forecast that the same weights give;
+  ///  "ensemble":   dy^T rho R^-1 Ya Xf^T g / (N-1)   (Kalnay et al. 2012; LETKF).
+  /// For the GETKF the forecast of a modulated perturbation is taken as the modulated forecast
+  /// perturbation (the vertical modes do not change in time).
+  Eigen::MatrixXd localImpact(const Eigen::VectorXd & dy, const ObsErrors_ & R,
+                              const Departures_ & locvector, const IncrementSet_ & fcPert,
+                              const Eigen::MatrixXd & gradient, const GeometryIterator_ & i,
+                              const std::string & method) override {
+    util::Timer timer(classname(), "localImpact");
+    // local forecast columns (nval x ncol) and their energy against the gradient (ncol x nterm)
+    Eigen::MatrixXd Z;
+    if (vertloc_.identity()) {
+      fcPert.packEigen(Z, i, 0);
+    } else {
+      Z = vertloc_.modulateIncrement(fcPert, i, 0);
+    }
+    ASSERT(Z.rows() == gradient.rows());
+    const Eigen::MatrixXd energy = Z.transpose() * gradient;
+    Eigen::MatrixXd sensitivity;   // (nloc x nterm)
+    if (method == "preemptive") {
+      const Eigen::MatrixXf HZ = vertloc_.identity() ? this->Yb_->packEigen(locvector)
+                                                     : HZb_->packEigen(locvector);
+      const Eigen::MatrixXf HZRinv = oops::ETKF_YbRinv(HZ, R);              // HZ rho R^-1
+      const float infl = this->inflopt_.getFloat("mult", 1.0);
+      const Eigen::MatrixXf A = oops::ETKF_YbRinvYbpI(HZ, HZRinv, (nens_ - 1) / infl);
+      const auto [eival, eivec] = useSVD_ ? oops::SingularValueDecomposition(A)
+                                          : oops::Eigendecomposition(A);
+      const Eigen::MatrixXd Pa = oops::ETKF_Pa(eival, eivec).template cast<double>();
+      sensitivity = HZRinv.template cast<double>().transpose() * (Pa * energy);
+    } else {
+      const Eigen::MatrixXf Ya = this->Ya_->packEigen(locvector);
+      const Eigen::MatrixXf YaRinv = oops::ETKF_YbRinv(Ya, R);
+      sensitivity = YaRinv.template cast<double>().transpose() * energy / (nens_ - 1.0);
+    }
+    return (sensitivity.array().colwise() * dy.array()).matrix();
+  }
+
   /// The augmented (hybrid) local update is to be used instead of the plain one
   bool hybridActive() const {return hybridActive_;}
   /// Hybrid covariance or scale-dependent localization configured (whatever the iteration)

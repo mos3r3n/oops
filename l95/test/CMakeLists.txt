@@ -78,6 +78,10 @@ list( APPEND l95_test_input
   testinput/forecast_identitymodel.yaml
   testinput/fsoi_3dvar_dripcg.yaml
   testinput/fsoi_3dvar_pcg.yaml
+  testinput/efso_getkf.yaml
+  testinput/efso_getkf_observer.yaml
+  testinput/efso_letkf.yaml
+  testinput/efso_truth.yaml
   testinput/genenspert.yaml
   testinput/geometry.yaml
   testinput/geometry_iterator.yaml
@@ -222,6 +226,10 @@ list( APPEND l95_testoutput
   testoutput/forecast_identitymodel.test
   testoutput/fsoi_3dvar_dripcg.test
   testoutput/fsoi_3dvar_pcg.test
+  testoutput/efso_getkf.test
+  testoutput/efso_getkf_observer.test
+  testoutput/efso_letkf.test
+  testoutput/efso_truth.test
   testoutput/genenspert.test
   testoutput/getkf.test
   testoutput/getkf_perturbed_linearobserver.test
@@ -862,6 +870,27 @@ ecbuild_add_test( TARGET oops_l95_letkf
                   ARGS testinput/letkf.yaml
                   OMP 2
                   TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+# EFSO: impacts of the LETKF's and GETKF's observations on the 3-h forecast error
+ecbuild_add_test( TARGET oops_l95_efso_truth
+                  COMMAND l95_forecast.x
+                  ARGS testinput/efso_truth.yaml
+                  TEST_DEPENDS oops_l95_truth )
+
+ecbuild_add_test( TARGET oops_l95_efso_letkf
+                  COMMAND l95_efso.x
+                  ARGS testinput/efso_letkf.yaml
+                  TEST_DEPENDS oops_l95_letkf oops_l95_efso_truth )
+
+ecbuild_add_test( TARGET oops_l95_efso_getkf_observer
+                  COMMAND l95_letkf.x
+                  ARGS testinput/efso_getkf_observer.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+ecbuild_add_test( TARGET oops_l95_efso_getkf
+                  COMMAND l95_efso.x
+                  ARGS testinput/efso_getkf.yaml
+                  TEST_DEPENDS oops_l95_efso_getkf_observer oops_l95_efso_truth )
 
 # local particle filter in the LETKF framework (LNETF transform, tempering, hybrid with LETKF)
 ecbuild_add_test( TARGET oops_l95_lpf

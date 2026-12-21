@@ -38,6 +38,10 @@ ecbuild_add_executable( TARGET  l95_letkf.x
                         SOURCES LETKF.cc
                         LIBS    lorenz95)
 
+ecbuild_add_executable( TARGET  l95_efso.x
+                        SOURCES EFSO.cc
+                        LIBS    lorenz95)
+
 ecbuild_add_executable( TARGET  l95_hofx.x
                         SOURCES HofX.cc
                         LIBS    lorenz95 )
