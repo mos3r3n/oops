@@ -200,11 +200,13 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   void measurementUpdate(const IncrementSet_ &, IncrementSet_ &) override;
   using LocalEnsembleSolver<MODEL, OBS>::measurementUpdate;
 
-  /// EFSO with the solver's own Pa: the plain LETKF (members) and GETKF (modulated members)
+  /// EFSO and preemptive forecast with the solver's own Pa: the plain LETKF (members) and
+  /// GETKF (modulated members)
   void checkImpactSupported(const std::string & method) const override {
     if (augmentedConfigured() || lpf_ || this->doCrossValidation) {
-      throw eckit::NotImplemented("EFSO: not with 'hybrid', 'scale dependent localization', "
-                                  "'lpf' or 'cross validation'", Here());
+      throw eckit::NotImplemented("EFSO / preemptive forecast: not with 'hybrid', 'scale "
+                                  "dependent localization', 'lpf' or 'cross validation'",
+                                  Here());
     }
     if (method == "ensemble" && !vertloc_.identity()) {
       throw eckit::NotImplemented("EFSO method 'ensemble' is for the LETKF; use 'preemptive' "

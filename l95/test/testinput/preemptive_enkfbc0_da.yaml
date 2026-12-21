@@ -1,0 +1,71 @@
+# The LETKF with EnKF bias correction of letkf_enkfbc.yaml, written to its own files for
+# oops_l95_preemptive_enkfbc0 (H(x) read from these obs files).
+time window:
+  begin: 2010-01-01T21:00:00Z
+  length: PT6H
+
+geometry:
+  resol: 40
+
+# use 3D for middle of the window
+background:
+  members from template:
+    template:
+      date: &date 2010-01-02T00:00:00Z
+      filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+    pattern: %mem%
+    nmembers: 5
+
+observations:
+  observers:
+  # bias corrected: prior coefficient 0.5, the observations are unbiased (truth + noise)
+  - obs error:
+      covariance model: diagonal
+    obs localizations:
+      - lengthscale: .1
+    obs space:
+      name: biased
+      obsdatain:
+        obsfile: Data/truth3d.2010-01-02T00:00:00Z.obt
+      obsdataout:
+        obsfile: Data/preemptive_enkfbc0_da_biased.2010-01-02T00:00:00Z.obt
+    obs operator: {}
+    obs bias:
+      bias: 0.5
+      covariance:
+        standard_deviation: 1.0
+      enkf bc:
+        state update: corrected innovations
+        update covariance: ensemble
+  # anchor: the same observations without bias correction
+  - obs error:
+      covariance model: diagonal
+    obs localizations:
+      - lengthscale: .1
+    obs space:
+      name: anchor
+      obsdatain:
+        obsfile: Data/truth3d.2010-01-02T00:00:00Z.obt
+      obsdataout:
+        obsfile: Data/preemptive_enkfbc0_da_anchor.2010-01-02T00:00:00Z.obt
+    obs operator: {}
+
+driver:
+  save posterior mean: true
+  update obs config with geometry info: false
+
+local ensemble DA:
+  solver: Deterministic LETKF
+  enkf bias correction:
+    anchoring: true
+    tile size: 0
+  inflation:
+    rtps: 0.5
+    rtpp: 0.5
+    mult: 1.1
+
+output:
+  datadir: Data
+  date: *date
+  exp: preemptive_enkfbc0_da.%{member}%
+  type: an

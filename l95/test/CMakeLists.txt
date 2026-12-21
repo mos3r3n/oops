@@ -137,6 +137,8 @@ list( APPEND l95_test_input
   testinput/obsoperator.yaml
   testinput/obsspace.yaml
   testinput/obsvector.yaml
+  testinput/preemptive_enkfbc0.yaml
+  testinput/preemptive_enkfbc0_da.yaml
   testinput/preemptive_fc_from_analysis.yaml
   testinput/preemptive_getkf0.yaml
   testinput/preemptive_getkf0_da.yaml
@@ -267,6 +269,7 @@ list( APPEND l95_testoutput
   testoutput/makeobs4d12h.test
   testoutput/makeobsbias.test
   testoutput/makeobspert.test
+  testoutput/preemptive_enkfbc0.test
   testoutput/preemptive_fc_from_analysis.test
   testoutput/preemptive_getkf0.test
   testoutput/preemptive_letkf.test
@@ -964,6 +967,26 @@ ecbuild_add_test( TARGET oops_l95_preemptive_getkf0_compare
                   ARGS ${CMAKE_CURRENT_SOURCE_DIR}/compare_files.sh Data/preemptive_getkf0_da
                        Data/preemptive_getkf0 .an.2010-01-02T00:00:00Z.l95 001 002 003 004 005
                   TEST_DEPENDS oops_l95_preemptive_getkf0_da oops_l95_preemptive_getkf0 )
+
+# with EnKF bias correction and H(x), QC, obs errors and bias predictors read from the obs
+# files of the assimilation: its analysis to the precision of the H(x) in the files (6 digits)
+ecbuild_add_test( TARGET oops_l95_preemptive_enkfbc0_da
+                  COMMAND l95_letkf.x
+                  ARGS testinput/preemptive_enkfbc0_da.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+ecbuild_add_test( TARGET oops_l95_preemptive_enkfbc0
+                  COMMAND l95_preemptive.x
+                  ARGS testinput/preemptive_enkfbc0.yaml
+                  TEST_DEPENDS oops_l95_preemptive_enkfbc0_da )
+
+ecbuild_add_test( TARGET oops_l95_preemptive_enkfbc0_compare
+                  TYPE SCRIPT
+                  COMMAND bash
+                  ARGS ${CMAKE_CURRENT_SOURCE_DIR}/compare_files.sh -t 1.0e-5
+                       Data/preemptive_enkfbc0_da Data/preemptive_enkfbc0
+                       .an.2010-01-02T00:00:00Z.l95 000 001 002 003 004 005
+                  TEST_DEPENDS oops_l95_preemptive_enkfbc0_da oops_l95_preemptive_enkfbc0 )
 
 ecbuild_add_test( TARGET oops_l95_preemptive_fc_from_analysis
                   COMMAND l95_forecast.x

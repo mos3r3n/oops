@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -232,6 +233,19 @@ class EnKFBiasCorrection {
     source_ = source;
   }
 
+  /// H(x) read from disk: the predictors kept by the run that computed it (keepPredictors wrote
+  /// them as EnKFBCPredictorPrior<k>, which the obs files carry). The group EnKFBCPredictor<k>
+  /// of the files holds those of the last H(x) of that run (the last member, or the posterior
+  /// observer), not of the background mean state or control member.
+  void usePredictorsFromFiles() {
+    source_ = "background mean state or control member (EnKFBCPredictorPrior of the obs files)";
+  }
+
+  /// Whether update writes the posterior coefficients and covariance to "obs bias.output
+  /// file" (default true; false for the applications that replay an assimilation, so that
+  /// they do not overwrite its output)
+  void writeOutput(const bool write) {write_ = write;}
+
   /// Background covariance of the observation priors: sum over parts of scale * Y^T Y, Y the
   /// perturbations of a part (members x observations)
   typedef std::vector<std::pair<const DeparturesEnsemble_ *, double>> ObsCovarianceParts;
@@ -328,8 +342,16 @@ class EnKFBiasCorrection {
       const std::string pgroup = source_.empty() ? "EnKFBCPredictor" : "EnKFBCPredictorPrior";
       bk.pred.resize(bk.npred);
       for (size_t jp = 0; jp < bk.npred; ++jp) {
-        const ObsVector_ pv(obspaces_[jj], pgroup + std::to_string(jp));
-        pv.serialize(bk.pred[jp]);
+        std::unique_ptr<ObsVector_> pv;
+        try {
+          pv = std::make_unique<ObsVector_>(obspaces_[jj], pgroup + std::to_string(jp));
+        } catch (const std::exception & e) {
+          throw eckit::UserError("enkf bc: obs space " + name + ": no " + pgroup +
+                                 std::to_string(jp) + " (with H(x) read from disk the obs files "
+                                 "must come from a run with this EnKF bias correction): " +
+                                 e.what(), Here());
+        }
+        pv->serialize(bk.pred[jp]);
         ASSERT(bk.pred[jp].size() == nobs);
       }
       bk.patch = ownedLocations(jj, nobs / bk.nvars);
@@ -577,7 +599,7 @@ class EnKFBiasCorrection {
       size_t ib = 0;
       inc.deserialize(dbv, ib);
       (*posterior_)[jj] += inc;
-      (*posterior_)[jj].write(sp.biasConf);
+      if (write_) (*posterior_)[jj].write(sp.biasConf);
       // analysis variances for the next cycle: the diagonal of Pb^a (the coefficients not
       // updated keep ufo's values)
       {
@@ -596,7 +618,7 @@ class EnKFBiasCorrection {
                          << std::endl;
         }
       }
-      bk.cov->write(sp.biasConf);
+      if (write_) bk.cov->write(sp.biasConf);
 
       //   corrected innovations (none): d - P db and R; ..., inflated errors (posterior):
       //   d - P db and R + diag(P Pb^a P^T); inflated errors (prior): d and R + diag(P Bb P^T)
@@ -780,6 +802,7 @@ class EnKFBiasCorrection {
   std::vector<Space> spaces_;
   std::shared_ptr<ObsAux_> posterior_;
   std::string source_;   ///< whose predictors are kept (empty: none kept)
+  bool write_ = true;    ///< write the posterior coefficients and covariance
   bool anchoring_ = true;                  ///< anchor observations in the joint update
   std::vector<std::string> anchorNames_;   ///< anchor obs spaces (empty: all without obs bias)
   std::vector<bool> hasObsBias_;           ///< the observer has an "obs bias" section

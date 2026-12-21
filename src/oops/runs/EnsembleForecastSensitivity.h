@@ -245,8 +245,8 @@ class EnsembleForecastSensitivity : public Application {
       solver->readPosteriorHofX(params.posteriorHofxPrefix.value(), nens);
     }
     // EnKF bias correction: the innovations and observation errors of the update, as in the
-    // assimilation (nothing without "obs bias.enkf bc")
-    solver->enkfBiasCorrection();
+    // assimilation (nothing without "obs bias.enkf bc"); its output files are not rewritten
+    solver->enkfBiasCorrection(false);
 
     // ---- forecasts valid at the verification time ----
     const EFSOForecastParameters & fcParams = params.forecast.value();

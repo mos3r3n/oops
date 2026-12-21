@@ -29,6 +29,7 @@
 #include "oops/base/Variables.h"
 #include "oops/mpi/mpi.h"
 #include "oops/runs/Application.h"
+#include "oops/util/DateTime.h"
 #include "oops/util/Logger.h"
 #include "oops/util/parameters/OptionalParameter.h"
 #include "oops/util/parameters/Parameter.h"
@@ -154,9 +155,14 @@ class PreemptiveForecast : public Application {
                 ? Variables(fullConfig, "increment variables") : bkg.variables();
       solver = LocalEnsembleSolverFactory<MODEL, OBS>::create(obsdb, geometry, fullConfig,
                                                               nens, *bkgMean, incvars);
+      // the plain deterministic LETKF/GETKF (no hybrid, SDL, lpf, cross validation, EAKF):
+      // their update is a transform of the input perturbations by weights that depend on the
+      // observations only
+      solver->checkImpactSupported("preemptive");
       solver->computeHofX(bkg, 0, fullConfig.getBool("driver.read HX from disk", true));
     }
-    solver->enkfBiasCorrection();
+    // EnKF bias correction as in the assimilation, without rewriting its output files
+    solver->enkfBiasCorrection(false);
 
     // ---- each forecast ----
     const std::vector<PreemptiveForecastItemParameters> & items = params.forecasts.value();
@@ -168,6 +174,14 @@ class PreemptiveForecast : public Application {
       if (fc.ens_size() != nens) {
         throw eckit::UserError("preemptive.forecasts: the ensemble must have as many members "
                                "as the background", Here());
+      }
+      for (size_t jj = 0; jj < nens; ++jj) {
+        for (size_t jt = 0; jt < fc.time_size(); ++jt) {
+          if (fc(jt, jj).validTime() != fc(jt, 0).validTime()) {
+            throw eckit::UserError("preemptive.forecasts: the members of an ensemble must be "
+                                   "valid at the same times", Here());
+          }
+        }
       }
       const StateSet_ fcMean = fc.ens_mean();
       const IncrementSet_ fcPert(fc, fcMean, incvars, members);
@@ -224,6 +238,10 @@ class PreemptiveForecast : public Application {
     if (verify) verif = std::make_unique<State_>(geometry, *item.verification.value());
     std::unique_ptr<State_> xfa;
     if (real) xfa = std::make_unique<State_>(geometry, *item.fromAnalysis.value());
+    if ((verif && verif->validTime() != vt) || (xfa && xfa->validTime() != vt)) {
+      throw eckit::UserError("preemptive.forecasts: 'verification' and 'from analysis' must be "
+                             "valid at the time of the forecasts, " + vt.toString(), Here());
+    }
 
     const std::string name = "Preemptive forecast " + std::to_string(jf + 1);
     for (size_t jv = 0; jv < incvars.size(); ++jv) {

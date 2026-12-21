@@ -1,0 +1,91 @@
+# Preemptive forecast at lead time 0 of the LETKF with EnKF bias correction
+# (preemptive_enkfbc0_da.yaml), H(x), QC, obs errors and the bias predictors read from its
+# obs files: the members must be its analysis members (to the precision of the H(x) in the files).
+time window:
+  begin: 2010-01-01T21:00:00Z
+  length: PT6H
+
+geometry:
+  resol: 40
+
+# use 3D for middle of the window
+background:
+  members from template:
+    template:
+      date: &date 2010-01-02T00:00:00Z
+      filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+    pattern: %mem%
+    nmembers: 5
+
+observations:
+  observers:
+  # bias corrected: prior coefficient 0.5, the observations are unbiased (truth + noise)
+  - obs error:
+      covariance model: diagonal
+    obs localizations:
+      - lengthscale: .1
+    obs space:
+      name: biased
+      obsdatain:
+        obsfile: Data/preemptive_enkfbc0_da_biased.2010-01-02T00:00:00Z.obt
+      obsdataout:
+        obsfile: Data/preemptive_enkfbc0_biased.2010-01-02T00:00:00Z.obt
+    obs operator: {}
+    obs bias:
+      bias: 0.5
+      covariance:
+        standard_deviation: 1.0
+      enkf bc:
+        state update: corrected innovations
+        update covariance: ensemble
+  # anchor: the same observations without bias correction
+  - obs error:
+      covariance model: diagonal
+    obs localizations:
+      - lengthscale: .1
+    obs space:
+      name: anchor
+      obsdatain:
+        obsfile: Data/preemptive_enkfbc0_da_anchor.2010-01-02T00:00:00Z.obt
+      obsdataout:
+        obsfile: Data/preemptive_enkfbc0_anchor.2010-01-02T00:00:00Z.obt
+    obs operator: {}
+
+driver:
+  read HX from disk: true
+  update obs config with geometry info: false
+
+local ensemble DA:
+  solver: Deterministic LETKF
+  enkf bias correction:
+    anchoring: true
+    tile size: 0
+  inflation:
+    rtps: 0.5
+    rtpp: 0.5
+    mult: 1.1
+
+preemptive:
+  forecasts:
+  - ensemble:
+      members from template:
+        template:
+          date: 2010-01-02T00:00:00Z
+          filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+        pattern: %mem%
+        nmembers: 5
+    output:
+      mean:
+        datadir: Data
+        date: *date
+        exp: preemptive_enkfbc0.%{member}%
+        type: an
+      members:
+        datadir: Data
+        date: *date
+        exp: preemptive_enkfbc0.%{member}%
+        type: an
+
+test:
+  reference filename: testoutput/preemptive_enkfbc0.test
+  float relative tolerance: 1.0e-5

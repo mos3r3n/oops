@@ -109,10 +109,13 @@ class LocalEnsembleSolver {
   /// coefficient update (written to their "obs bias.output file") and the inflation of their
   /// observation errors for the update. After computeHofX (and computeControlInnovations) of
   /// iteration 0, before measurementUpdate; does nothing without "enkf bc".
-  void enkfBiasCorrection() {
+  /// \p writeOutput false: the posterior coefficients are not written (EFSO, preemptive
+  /// forecast: they replay an assimilation and must not overwrite its output).
+  void enkfBiasCorrection(const bool writeOutput = true) {
     if (!enkfbc_) enkfbc_ = std::make_unique<EnKFBiasCorrection<MODEL, OBS>>(
         obspaces_, observersconf_, enkfbcconf_);
     if (!enkfbc_->active()) return;
+    enkfbc_->writeOutput(writeOutput);
     ASSERT(R_ && invVarR_ && Yb_);
     typename EnKFBiasCorrection<MODEL, OBS>::ObsCovarianceParts parts;
     obsBackgroundCovariance(parts);
@@ -215,10 +218,11 @@ class LocalEnsembleSolver {
 
   // ---- ensemble forecast sensitivity to observations (EnsembleForecastSensitivity) ----
 
-  /// \brief Stops with a message if this solver, as configured, has no EFSO.
+  /// \brief Stops with a message if this solver, as configured, has no EFSO (\p method
+  /// "preemptive" or "ensemble"); "preemptive" also checks the preemptive forecast.
   virtual void checkImpactSupported(const std::string & method) const {
-    throw eckit::NotImplemented("EFSO is implemented for the deterministic LETKF and GETKF "
-                                "only", Here());
+    throw eckit::NotImplemented("EFSO and the preemptive forecast are implemented for the "
+                                "deterministic LETKF and GETKF only", Here());
   }
 
   /// \brief EFSO: impact of every assimilated observation on a forecast-error norm.
@@ -273,6 +277,13 @@ class LocalEnsembleSolver {
     if (!enkfbc_) enkfbc_ = std::make_unique<EnKFBiasCorrection<MODEL, OBS>>(
         obspaces_, observersconf_, enkfbcconf_);
     if (enkfbc_->active()) enkfbc_->keepPredictors(source);
+  }
+  /// EnKF bias correction, H(x) read from disk: the predictors kept in the obs files
+  void readEnKFBCPredictors(const size_t iteration) {
+    if (iteration != 0) return;
+    if (!enkfbc_) enkfbc_ = std::make_unique<EnKFBiasCorrection<MODEL, OBS>>(
+        obspaces_, observersconf_, enkfbcconf_);
+    if (enkfbc_->active()) enkfbc_->usePredictorsFromFiles();
   }
   std::shared_ptr<const ObsAux_> posteriorObsAux_;  ///< posterior bias (EnKF bias correction)
   std::shared_ptr<const ObsAux_> obsAuxOverride_;   ///< bias of the H(x), if not from the files
@@ -968,6 +979,7 @@ Observations<OBS> LocalEnsembleSolver<MODEL, OBS>::computeHofX(
 
   if (readFromDisk) {
     readHofX(obsens, nens, iteration, y_mean_xb);
+    readEnKFBCPredictors(iteration);
     initializeAssimilatedMask();
   } else {
     // compute and save H(x)

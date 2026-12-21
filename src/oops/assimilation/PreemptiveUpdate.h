@@ -41,19 +41,19 @@ void update(LocalEnsembleSolver<MODEL, OBS> & solver, const Geometry<MODEL> & ge
 /// The members of the forecast from the analysis, in place of the forecast members \p fc, as
 /// LocalEnsembleDA forms the analysis members: the forecast mean plus \p anaPert when the
 /// increment variables are the state variables, else each member plus the change of its
-/// perturbation (the other variables keep their forecast values).
+/// perturbation (the other variables keep their forecast values). \p anaPert is used as
+/// work space (no extra ensemble in memory).
 template <typename MODEL>
 void formMembers(StateSet<MODEL> & fc, const StateSet<MODEL> & fcMean,
-                 const IncrementSet<MODEL> & fcPert, const IncrementSet<MODEL> & anaPert) {
+                 const IncrementSet<MODEL> & fcPert, IncrementSet<MODEL> & anaPert) {
   if (anaPert.variables() == fc.variables()) {
     for (size_t jj = 0; jj < fc.ens_size(); ++jj) {
       for (size_t it = 0; it < fc.time_size(); ++it) fc(it, jj) = fcMean[it];
     }
     fc += anaPert;
   } else {
-    IncrementSet<MODEL> change(anaPert);
-    change -= fcPert;
-    fc += change;
+    anaPert -= fcPert;
+    fc += anaPert;
   }
 }
 
