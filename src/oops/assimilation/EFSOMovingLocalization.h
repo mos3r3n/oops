@@ -18,6 +18,7 @@
 #include "oops/base/Increment.h"
 #include "oops/base/LocalIncrement.h"
 #include "oops/interface/GeometryIterator.h"
+#include "oops/util/missingValues.h"
 
 namespace oops {
 namespace efso {
@@ -82,8 +83,16 @@ struct MovingLocalization {
           found = true;
           if (nlev == 0) break;
           if (level < 0) {
-            for (size_t k = 0; k < nlev; ++k) uv[c] += vals[off + k];
-            uv[c] /= static_cast<double>(nlev);
+            // mean over the levels; padding (missing values, MPAS 2D iterator) left out
+            const double missing = util::missingValue<double>();
+            size_t n = 0;
+            for (size_t k = 0; k < nlev; ++k) {
+              if (vals[off + k] != missing) {
+                uv[c] += vals[off + k];
+                ++n;
+              }
+            }
+            if (n > 0) uv[c] /= static_cast<double>(n);
           } else {
             if (static_cast<size_t>(level) >= nlev) {
               throw eckit::BadValue("efso moving localization: wind level " +

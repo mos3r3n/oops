@@ -1348,19 +1348,36 @@ Eigen::MatrixXd LocalEnsembleSolver<MODEL, OBS>::localGradient(
   const LocalIncrement local = gradient.getLocal(i);
   const std::vector<double> & vals = local.getVals();
   const Variables & vars = local.getVars();
-  // values per variable: one each (3D iterator) or the variable's levels (2D iterator)
+  // Values per variable, in the layout of getLocal: its own lengths when it gives them (MPAS
+  // 2D iterator: nVertLevels for every variable, a 2D field padded with missing values), else
+  // one each (3D iterator) or the variable's levels.
   std::vector<size_t> sizes(vars.size(), 1);
-  if (vals.size() != vars.size()) sizes = geometry_.variableSizes(vars);
+  const std::vector<int> & lens = local.getVarLens();
+  if (lens.size() == vars.size() &&
+      static_cast<size_t>(std::accumulate(lens.begin(), lens.end(), 0)) == vals.size()) {
+    for (size_t jv = 0; jv < vars.size(); ++jv) sizes[jv] = static_cast<size_t>(lens[jv]);
+  } else if (vals.size() != vars.size()) {
+    sizes = geometry_.variableSizes(vars);
+  }
   Eigen::MatrixXd g = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(vals.size()),
                                             static_cast<Eigen::Index>(nterm));
+  // Padding (missing values) stays 0: the forecast columns and increments hold padding at the
+  // same rows, which then adds nothing to Z' g or dx' g.
+  const double missing = util::missingValue<double>();
   size_t row = 0;
   for (size_t jv = 0; jv < vars.size(); ++jv) {
     const auto term = termOfVariable.find(vars[jv].name());
     for (size_t jl = 0; jl < sizes[jv]; ++jl, ++row) {
-      if (term != termOfVariable.end()) g(row, term->second) = vals[row];
+      if (term != termOfVariable.end() && vals[row] != missing && std::isfinite(vals[row])) {
+        g(row, term->second) = vals[row];
+      }
     }
   }
-  ASSERT(row == vals.size());
+  if (row != vals.size()) {
+    throw eckit::BadValue("EFSO localGradient: " + std::to_string(vals.size()) +
+                          " values at a grid point, but the variable sizes add up to " +
+                          std::to_string(row), Here());
+  }
   return g;
 }
 
