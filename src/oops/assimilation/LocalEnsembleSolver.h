@@ -53,6 +53,7 @@
 #include "oops/interface/GeometryIterator.h"
 #include "oops/interface/ModelAuxControl.h"
 #include "oops/interface/ObsDataVector.h"
+#include "oops/interface/ObsVector.h"
 #include "oops/util/abor1_cpp.h"
 #include "oops/util/Logger.h"
 #include "oops/util/missingValues.h"
@@ -278,6 +279,28 @@ class LocalEnsembleSolver {
         obspaces_, observersconf_, enkfbcconf_);
     if (enkfbc_->active()) enkfbc_->keepPredictors(source);
   }
+  /// H(x) read from disk: the observation errors (and with them the QC: missing errors) of
+  /// the update are those after the filters of H(mean(Xb)), which the run that wrote the files
+  /// saved as EffectiveError<iteration>. The group "ObsError" holds those of the last H(x) of
+  /// that run: with "do posterior observer" those of the posterior (iteration 1), after its
+  /// filters. Without EffectiveError<iteration> (no filters, an older run) "ObsError" is used.
+  void readUpdateObsErrors(const size_t iteration) {
+    const std::string group = "EffectiveError" + std::to_string(iteration);
+    for (size_t jj = 0; jj < obspaces_.size(); ++jj) {
+      std::unique_ptr<ObsVector<OBS>> err;
+      try {
+        err = std::make_unique<ObsVector<OBS>>(obspaces_[jj], group);
+      } catch (const std::exception &) {
+        Log::warning() << "H(x) read from disk: " << obspaces_[jj].obsname() << " has no "
+                       << group << ", the obs errors are those of ObsError" << std::endl;
+        continue;
+      }
+      (*R_)[jj].update(*err);
+      Log::info() << "H(x) read from disk: " << obspaces_[jj].obsname() << " obs errors from "
+                  << group << std::endl;
+    }
+  }
+
   /// EnKF bias correction, H(x) read from disk: the predictors kept in the obs files
   void readEnKFBCPredictors(const size_t iteration) {
     if (iteration != 0) return;
@@ -980,6 +1003,7 @@ Observations<OBS> LocalEnsembleSolver<MODEL, OBS>::computeHofX(
   if (readFromDisk) {
     readHofX(obsens, nens, iteration, y_mean_xb);
     readEnKFBCPredictors(iteration);
+    readUpdateObsErrors(iteration);
     initializeAssimilatedMask();
   } else {
     // compute and save H(x)
