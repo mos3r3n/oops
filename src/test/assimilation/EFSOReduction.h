@@ -17,10 +17,13 @@
 #include <string>
 #include <vector>
 
+#include "atlas/array.h"
+#include "atlas/field.h"
 #include "eckit/mpi/Comm.h"
 #include "eckit/testing/Test.h"
 
 #include "oops/../test/TestEnvironment.h"
+#include "oops/assimilation/EFSOEnergyNorm.h"
 #include "oops/assimilation/EFSOMovingLocalization.h"
 #include "oops/assimilation/EFSOReduction.h"
 #include "oops/mpi/mpi.h"
@@ -190,6 +193,108 @@ CASE("assimilation/EFSOReduction/movingLocalizationUpstream") {
   EXPECT(p[0] == q[0] && p[1] == q[1]);
   p = upstream(q, 5.0, 5.0, 0.0);
   EXPECT(p[0] == q[0] && p[1] == q[1]);
+}
+
+CASE("assimilation/EFSOReduction/totalEnergyWeights") {
+  // 3 points (the third a halo copy of the first), 4 levels, pressure from 1000 to 250 hPa
+  const eckit::mpi::Comm & comm = oops::mpi::myself();
+  const size_t npts = 3, nlev = 4;
+  using atlas::array::make_shape;
+  using atlas::array::make_view;
+  atlas::Field area("area", atlas::array::make_datatype<double>(), make_shape(npts, 1));
+  atlas::Field owned("owned", atlas::array::make_datatype<int>(), make_shape(npts, 1));
+  atlas::Field lonlat("lonlat", atlas::array::make_datatype<double>(), make_shape(npts, 2));
+  atlas::Field pres("air_pressure", atlas::array::make_datatype<double>(),
+                    make_shape(npts, nlev));
+  {
+    auto a = make_view<double, 2>(area);
+    auto o = make_view<int, 2>(owned);
+    auto ll = make_view<double, 2>(lonlat);
+    auto p = make_view<double, 2>(pres);
+    const double areas[3] = {1.0, 3.0, 1.0};
+    const double lons[3] = {100.0, 250.0, 100.0};
+    for (size_t jp = 0; jp < npts; ++jp) {
+      a(jp, 0) = areas[jp];
+      o(jp, 0) = jp < 2 ? 1 : 0;
+      ll(jp, 0) = lons[jp];
+      ll(jp, 1) = 1.0;
+      for (size_t jl = 0; jl < nlev; ++jl) p(jp, jl) = 1.0e5 - 2.5e4 * jl;
+    }
+  }
+  auto makeWeights = [&]() {
+    atlas::FieldSet w;
+    w.add(atlas::Field("u", atlas::array::make_datatype<double>(), make_shape(npts, nlev)));
+    w.add(atlas::Field("t", atlas::array::make_datatype<float>(), make_shape(npts, nlev)));
+    w.add(atlas::Field("q", atlas::array::make_datatype<double>(), make_shape(npts, nlev)));
+    w.add(atlas::Field("ps", atlas::array::make_datatype<double>(), make_shape(npts, 1)));
+    w.add(atlas::Field("other", atlas::array::make_datatype<double>(), make_shape(npts, nlev)));
+    return w;
+  };
+  oops::efso::EnergyNorm norm;
+  norm.kinds = {{"u", "u"}, {"t", "T"}, {"q", "q"}, {"ps", "ps"}};
+  atlas::FieldSet w = makeWeights();
+  oops::efso::fillEnergyWeights(w, area, &owned, &lonlat, pres, norm, comm);
+
+  // owned points: the weights of a kind add up to its coefficient (area x mass shares = 1)
+  auto sumOwned = [&](const std::string & name) {
+    double s = 0.0;
+    const atlas::Field & f = w[name];
+    for (size_t jp = 0; jp < 2; ++jp) {
+      for (size_t jl = 0; jl < static_cast<size_t>(f.shape(1)); ++jl) {
+        s += f.datatype() == atlas::array::DataType::kind<double>()
+            ? make_view<double, 2>(f)(jp, jl) : make_view<float, 2>(f)(jp, jl);
+      }
+    }
+    return s;
+  };
+  const double cp = 1005.7, rd = 287.05, lv = 2.5e6, tr = 280.0, pr = 1.0e5;
+  EXPECT(std::abs(sumOwned("u") - 1.0) < 1.0e-12);
+  EXPECT(std::abs(sumOwned("t") - cp / tr) < 1.0e-5);
+  EXPECT(std::abs(sumOwned("q") / (lv * lv / (cp * tr)) - 1.0) < 1.0e-12);
+  EXPECT(std::abs(sumOwned("ps") - rd * tr / (pr * pr)) < 1.0e-18);
+  EXPECT(sumOwned("other") == 0.0);
+  // area shares 1/4 and 3/4; equal layers (constant 250 hPa spacing): 1/4 each
+  const auto u = make_view<double, 2>(w["u"]);
+  EXPECT(std::abs(u(0, 0) - 0.25 * 0.25) < 1.0e-12);
+  EXPECT(std::abs(u(1, 3) - 0.75 * 0.25) < 1.0e-12);
+  // the halo copy of point 0 has the weights of point 0, not counted in the area sum
+  EXPECT(std::abs(u(2, 1) - u(0, 1)) < 1.0e-15);
+
+  // region (the first point only) and a top at 600 hPa (levels 1000, 750 hPa kept)
+  norm.region = {-10.0, 10.0, 90.0, 110.0};
+  norm.topPressure = 6.0e4;
+  atlas::FieldSet w2 = makeWeights();
+  oops::efso::fillEnergyWeights(w2, area, &owned, &lonlat, pres, norm, comm);
+  const auto u2 = make_view<double, 2>(w2["u"]);
+  EXPECT(std::abs(u2(0, 0) - 0.5) < 1.0e-12);
+  EXPECT(std::abs(u2(0, 1) - 0.5) < 1.0e-12);
+  EXPECT(u2(0, 2) == 0.0 && u2(0, 3) == 0.0);
+  for (size_t jl = 0; jl < nlev; ++jl) EXPECT(u2(1, jl) == 0.0);
+  EXPECT(std::abs(make_view<double, 2>(w2["ps"])(0, 0) - rd * tr / (pr * pr)) < 1.0e-18);
+
+  // the same with the levels top first (MPAS fieldsets): the same weights, reversed
+  atlas::Field presTop("air_pressure", atlas::array::make_datatype<double>(),
+                       make_shape(npts, nlev));
+  {
+    auto p = make_view<double, 2>(pres);
+    auto pt = make_view<double, 2>(presTop);
+    for (size_t jp = 0; jp < npts; ++jp) {
+      for (size_t jl = 0; jl < nlev; ++jl) pt(jp, jl) = p(jp, nlev - 1 - jl);
+    }
+  }
+  atlas::FieldSet w5 = makeWeights();
+  oops::efso::fillEnergyWeights(w5, area, &owned, &lonlat, presTop, norm, comm);
+  const auto u5 = make_view<double, 2>(w5["u"]);
+  for (size_t jl = 0; jl < nlev; ++jl) EXPECT(std::abs(u5(0, jl) - u2(0, nlev - 1 - jl)) < 1e-12);
+
+  // wrong level count and empty region are refused
+  norm.region = {50.0, 60.0, 0.0, 10.0};
+  atlas::FieldSet w3 = makeWeights();
+  EXPECT_THROWS(oops::efso::fillEnergyWeights(w3, area, &owned, &lonlat, pres, norm, comm));
+  norm.region.clear();
+  atlas::FieldSet w4;
+  w4.add(atlas::Field("u", atlas::array::make_datatype<double>(), make_shape(npts, nlev + 1)));
+  EXPECT_THROWS(oops::efso::fillEnergyWeights(w4, area, &owned, &lonlat, pres, norm, comm));
 }
 
 CASE("assimilation/EFSOReduction/twoOwnersRefused") {

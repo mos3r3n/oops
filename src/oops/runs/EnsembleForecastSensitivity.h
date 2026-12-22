@@ -17,11 +17,13 @@
 #include <numeric>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "eckit/config/LocalConfiguration.h"
 #include "eckit/exception/Exceptions.h"
 #include "oops/assimilation/EFSOCalculator.h"
+#include "oops/assimilation/EFSOEnergyNorm.h"
 #include "oops/assimilation/EFSOMovingLocalization.h"
 #include "oops/assimilation/instantiateLocalEnsembleSolverFactory.h"
 #include "oops/assimilation/LocalEnsembleSolver.h"
@@ -77,9 +79,36 @@ class EFSOTermParameters : public Parameters {
   RequiredParameter<std::vector<std::string>> variables{"variables", this};
 };
 
+/// Total-energy norm with the weights computed here (efso::EnergyNorm): the geometry's cell
+/// areas ("area", "owned" of Geometry::fields()) and the layer masses from a pressure field
+class EFSOTotalEnergyParameters : public Parameters {
+  OOPS_CONCRETE_PARAMETERS(EFSOTotalEnergyParameters, Parameters)
+ public:
+  Parameter<double> referenceTemperature{"reference temperature", 280.0, this};
+  Parameter<double> referencePressure{"reference pressure", 1.0e5, this};
+  /// weight of the moist term (0: dry norm)
+  Parameter<double> moistWeight{"moist weight", 1.0, this};
+  /// [south, north, west, east] in degrees: only this region counts
+  OptionalParameter<std::vector<double>> region{"region", this};
+  /// Pa: layers with a lower pressure get no weight
+  Parameter<double> topPressure{"top pressure", 0.0, this};
+  /// layer pressure (Pa) for the layer masses, from "pressure state" (default: the
+  /// verification state's file, read with this variable only)
+  Parameter<std::string> pressureVariable{"pressure variable", "air_pressure", this};
+  OptionalParameter<eckit::LocalConfiguration> pressureState{"pressure state", this};
+  /// names of the increment variables of each kind
+  Parameter<std::string> eastwardWind{"eastward wind", "eastward_wind", this};
+  Parameter<std::string> northwardWind{"northward wind", "northward_wind", this};
+  Parameter<std::string> temperature{"temperature", "air_temperature", this};
+  Parameter<std::string> moisture{"moisture", "water_vapor_mixing_ratio_wrt_moist_air", this};
+  Parameter<std::string> surfacePressure{"surface pressure", "air_pressure_at_surface", this};
+};
+
 class EFSONormParameters : public Parameters {
   OOPS_CONCRETE_PARAMETERS(EFSONormParameters, Parameters)
  public:
+  /// total-energy norm computed from the geometry (default terms KE, PE, ME)
+  OptionalParameter<EFSOTotalEnergyParameters> totalEnergy{"total energy", this};
   /// C as an increment file (e.g. total-energy weights), else C = scalar I
   OptionalParameter<eckit::LocalConfiguration> weights{"weights", this};
   Parameter<double> scalar{"scalar", 1.0, this};
@@ -146,7 +175,9 @@ class EFSOParameters : public Parameters {
 ///     verification:
 ///       state: {...}
 ///     norm:
-///       weights: {...}                # or scalar: 1
+///       total energy: {...}           # computed here (EFSOTotalEnergyParameters; terms KE,
+///                                     # PE, ME by default), or
+///       weights: {...}                # C from a file, or scalar: 1
 ///       terms: [{name: KE, variables: [eastward_wind, northward_wind]}, ...]
 ///     moving localization:            # optional (Ota et al. 2013)
 ///       factor: 0.75
@@ -272,12 +303,17 @@ class EnsembleForecastSensitivity : public Application {
     }
     // the forecast from the analysis whose change the impacts decompose
     std::unique_ptr<State_> xfa;
+    // x_f^a - x_f^b: for the preemptive forecast the mean increment itself, not the difference
+    // of two states (in single precision, as MPAS, the state round trip costs digits of the
+    // increment)
+    std::unique_ptr<Increment_> dxa;
     if (method == "preemptive") {
       // the solver's weights applied to the forecast perturbations (preemptive forecast)
       std::unique_ptr<IncrementSet_> anaPert;
       preemptive::update(*solver, geometry, fcPert, incvars, anaPert);
+      dxa = std::make_unique<Increment_>(anaPert->ens_mean()[0]);
       xfa = std::make_unique<State_>(xfb);
-      *xfa += anaPert->ens_mean()[0];
+      *xfa += *dxa;
       Log::info() << "EFSO: forecast from the analysis formed with the solver's weights"
                   << std::endl;
     } else if (xfaReal) {
@@ -289,7 +325,13 @@ class EnsembleForecastSensitivity : public Application {
     // ---- norm weights C and gradient (1/2) C (e_a + e_b) ----
     const EFSONormParameters & normParams = params.norm.value();
     std::unique_ptr<Increment_> weights;
-    if (normParams.weights.value() != boost::none) {
+    if (normParams.totalEnergy.value() != boost::none) {
+      if (normParams.weights.value() != boost::none) {
+        throw eckit::UserError("efso.norm: 'total energy' or 'weights', not both", Here());
+      }
+      weights = energyWeights(geometry, incvars, vt, *normParams.totalEnergy.value(),
+                              params.verification.value().state.value());
+    } else if (normParams.weights.value() != boost::none) {
       weights = std::make_unique<Increment_>(geometry, incvars, vt);
       weights->read(*normParams.weights.value());
     }
@@ -300,12 +342,19 @@ class EnsembleForecastSensitivity : public Application {
         dx *= normParams.scalar.value();
       }
     };
-    Increment_ gradient(geometry, incvars, vt);
-    gradient.diff(*xfa, verif);
+    // e_a + e_b = 2 e_b + (x_f^a - x_f^b)
     Increment_ eb(geometry, incvars, vt);
     eb.diff(xfb, verif);
-    gradient += eb;
-    gradient *= 0.5;
+    Increment_ gradient(geometry, incvars, vt);
+    if (dxa) {
+      gradient = *dxa;
+      gradient *= 0.5;
+      gradient += eb;
+    } else {
+      gradient.diff(*xfa, verif);
+      gradient += eb;
+      gradient *= 0.5;
+    }
     applyNorm(gradient);
 
     const auto termsAndMap = readTerms(normParams, incvars);
@@ -313,8 +362,13 @@ class EnsembleForecastSensitivity : public Application {
     const std::map<std::string, std::size_t> & termOfVariable = std::get<1>(termsAndMap);
 
     // ---- actual change (1/2)(e_a' C e_a - e_b' C e_b) = (e_a - e_b)' g, by term ----
-    const std::vector<double> actual = changeByTerm(*solver, geometry, *xfa, xfb, gradient,
-                                                    termOfVariable, terms.size());
+    std::vector<double> actual;
+    if (dxa) {
+      actual = changeByTerm(*solver, geometry, *dxa, gradient, termOfVariable, terms.size());
+    } else {
+      actual = changeByTerm(*solver, geometry, *xfa, xfb, gradient, termOfVariable,
+                            terms.size());
+    }
     // the same for the real forecast from the analysis (its own gradient)
     std::vector<double> actualReal;
     if (xfaReal && method == "preemptive") {
@@ -395,6 +449,14 @@ class EnsembleForecastSensitivity : public Application {
                                    const size_t nterm) const {
     Increment_ change(geometry, g.variables(), g.validTime());
     change.diff(xa, xb);
+    return changeByTerm(solver, geometry, change, g, termOfVariable, nterm);
+  }
+
+  /// dx' g summed by term over the grid points of all tasks
+  std::vector<double> changeByTerm(const LocalSolver_ & solver, const Geometry_ & geometry,
+                                   const Increment_ & change, const Increment_ & g,
+                                   const std::map<std::string, std::size_t> & termOfVariable,
+                                   const size_t nterm) const {
     std::vector<double> out(nterm, 0.0);
     for (GeometryIterator_ i = geometry.begin(); i != geometry.end(); ++i) {
       const Eigen::MatrixXd gl = solver.localGradient(g, i, termOfVariable, nterm);
@@ -408,7 +470,65 @@ class EnsembleForecastSensitivity : public Application {
     return out;
   }
 
-  /// Terms and the term of each increment variable. Default: one term, "norm".
+  /// Weights C of the total-energy norm, computed from the geometry and a pressure field
+  std::unique_ptr<Increment_> energyWeights(const Geometry_ & geometry, const Variables & incvars,
+                                            const util::DateTime & vt,
+                                            const EFSOTotalEnergyParameters & te,
+                                            const eckit::LocalConfiguration & verifConf) const {
+    efso::EnergyNorm norm;
+    norm.referenceTemperature = te.referenceTemperature.value();
+    norm.referencePressure = te.referencePressure.value();
+    norm.moistWeight = te.moistWeight.value();
+    if (te.region.value() != boost::none) norm.region = *te.region.value();
+    norm.topPressure = te.topPressure.value();
+    norm.kinds = {{te.eastwardWind.value(), "u"}, {te.northwardWind.value(), "v"},
+                  {te.temperature.value(), "T"}, {te.moisture.value(), "q"},
+                  {te.surfacePressure.value(), "ps"}};
+
+    const atlas::FieldSet & gfields = geometry.fields();
+    if (!gfields.has("area")) {
+      throw eckit::NotImplemented("efso total energy: the geometry has no 'area' field "
+                                  "(use norm.weights)", Here());
+    }
+    const atlas::Field * owned = gfields.has("owned") ? &gfields["owned"] : nullptr;
+    atlas::Field lonlat;
+    if (!norm.region.empty()) lonlat = geometry.functionSpace().lonlat();
+
+    // layer pressure, by default from the verification state's file
+    eckit::LocalConfiguration pconf = te.pressureState.value() != boost::none
+        ? *te.pressureState.value() : verifConf;
+    const std::string pvar = te.pressureVariable.value();
+    pconf.set("state variables", std::vector<std::string>{pvar});
+    const State_ pstate(geometry, pconf);
+    atlas::FieldSet pfields;
+    pstate.toFieldSet(pfields);
+    if (!pfields.has(pvar)) {
+      throw eckit::UserError("efso total energy: no " + pvar + " in the pressure state", Here());
+    }
+
+    auto weights = std::make_unique<Increment_>(geometry, incvars, vt);
+    weights->zero();
+    atlas::FieldSet wfields;
+    weights->toFieldSet(wfields);
+    efso::fillEnergyWeights(wfields, gfields["area"], owned,
+                            norm.region.empty() ? nullptr : &lonlat, pfields[pvar], norm,
+                            this->getComm());
+    weights->fromFieldSet(wfields);
+    Log::info() << "EFSO total-energy norm: Tr " << norm.referenceTemperature << " K, pr "
+                << norm.referencePressure << " Pa, moist weight " << norm.moistWeight
+                << ", top pressure " << norm.topPressure << " Pa"
+                << (norm.region.empty() ? std::string("") : ", region given") << std::endl;
+    for (const auto & kv : norm.kinds) {
+      if (!incvars.has(kv.first)) {
+        Log::warning() << "EFSO total-energy norm: " << kv.first << " (" << kv.second
+                       << ") is not an increment variable: its term is left out" << std::endl;
+      }
+    }
+    return weights;
+  }
+
+  /// Terms and the term of each increment variable. Default: one term, "norm"; with the
+  /// total-energy norm KE (winds), PE (temperature, surface pressure) and ME (moisture).
   static std::tuple<std::vector<std::string>, std::map<std::string, std::size_t>>
   readTerms(const EFSONormParameters & normParams, const Variables & incvars) {
     std::vector<std::string> terms;
@@ -423,6 +543,26 @@ class EnsembleForecastSensitivity : public Application {
           }
           termOf[var] = terms.size() - 1;
         }
+      }
+    } else if (normParams.totalEnergy.value() != boost::none) {
+      const EFSOTotalEnergyParameters & te = *normParams.totalEnergy.value();
+      const std::vector<std::pair<std::string, std::vector<std::string>>> energy{
+          {"KE", {te.eastwardWind.value(), te.northwardWind.value()}},
+          {"PE", {te.temperature.value(), te.surfacePressure.value()}},
+          {"ME", {te.moisture.value()}}};
+      for (const auto & term : energy) {
+        bool any = false;
+        for (const auto & var : term.second) {
+          if (incvars.has(var)) {
+            if (!any) terms.push_back(term.first);
+            any = true;
+            termOf[var] = terms.size() - 1;
+          }
+        }
+      }
+      if (terms.empty()) {
+        throw eckit::UserError("efso total energy: none of its variables is an increment "
+                               "variable", Here());
       }
     } else {
       terms.push_back("norm");
