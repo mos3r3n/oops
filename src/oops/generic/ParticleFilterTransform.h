@@ -11,8 +11,10 @@
 #include <Eigen/Dense>
 #include <algorithm>
 #include <cmath>
-#include <random>
 #include <vector>
+
+#include <boost/random/mersenne_twister.hpp>
+#include <boost/random/normal_distribution.hpp>
 
 namespace oops {
 namespace lpf {
@@ -23,8 +25,11 @@ inline std::vector<Eigen::MatrixXd> meanPreservingRotations(const Eigen::Index N
                                                             const int count,
                                                             const unsigned int seed) {
   std::vector<Eigen::MatrixXd> rot;
-  std::mt19937 gen(seed);
-  std::normal_distribution<double> nd(0.0, 1.0);
+  // boost, not std: std::normal_distribution is implementation-defined (libstdc++ and libc++
+  // give different deviates from the same seed), boost's is the same on every platform
+  // (as util::NormalDistribution)
+  boost::random::mt19937 gen(seed);
+  boost::random::normal_distribution<double> nd(0.0, 1.0);
   auto randn = [&](const Eigen::Index r, const Eigen::Index c) {
     Eigen::MatrixXd M(r, c);
     for (Eigen::Index j = 0; j < c; ++j) for (Eigen::Index i = 0; i < r; ++i) M(i, j) = nd(gen);
