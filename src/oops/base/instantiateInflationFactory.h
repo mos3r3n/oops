@@ -8,6 +8,7 @@
 #ifndef OOPS_BASE_INSTANTIATEINFLATIONFACTORY_H_
 #define OOPS_BASE_INSTANTIATEINFLATIONFACTORY_H_
 
+#include "oops/base/AdaptiveFieldInflation.h"
 #include "oops/base/MultiplicativeInflation.h"
 #include "oops/base/RTPP.h"
 #include "oops/base/RTPS.h"
@@ -18,6 +19,7 @@ template <typename MODEL> void instantiateInflationFactory() {
   static InflationMaker<MODEL, MultiplicativeInflation<MODEL> >  makerMult_("Multiplicative");
   static InflationMaker<MODEL, RTPP<MODEL> >  makerRTPP_("RTPP");
   static InflationMaker<MODEL, RTPS<MODEL> >  makerRTPS_("RTPS");
+  static InflationMaker<MODEL, AdaptiveFieldInflation<MODEL> >  makerAdaptive_("Adaptive field");
 }
 
 }  // namespace oops

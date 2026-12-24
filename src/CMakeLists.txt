@@ -128,6 +128,7 @@ list(
   oops/atlas/Interpolator.h
 
   oops/base/Accumulator.h
+  oops/base/AdaptiveFieldInflation.h
   oops/base/DataSetBase.h
   oops/base/Departures.h
   oops/base/DeparturesEnsemble.h

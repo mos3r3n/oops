@@ -1,0 +1,12 @@
+Adaptive field inflation factor sqrt(lambda): 
+  Valid time: 2010-01-01T06:00:00Z
+  Resolution = 40, 20, 2
+  Streamfunction         :  Min=1.0000000000000000e+00, Max=2.3622290550308089e+00, RMS=1.3932075945483813e+00
+Adaptive field Analysis Increment member 1:
+  Valid time: 2010-01-01T12:00:00Z
+  Resolution = 40, 20, 2
+  Streamfunction         :  Min=-5.7093303364408396e+07, Max=5.8780255638878033e+07, RMS=2.2316433050445903e+07
+Adaptive field Updated Analysis Increment member 1:
+  Valid time: 2010-01-01T12:00:00Z
+  Resolution = 40, 20, 2
+  Streamfunction         :  Min=-5.7093632800871998e+07, Max=5.8723370954727679e+07, RMS=2.3112484811838716e+07

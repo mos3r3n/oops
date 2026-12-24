@@ -694,6 +694,36 @@ local ensemble DA:
   1.0/0.6, writes the fields) and `test_l95_sequential_enkf_adaptive_inflation` (EAKF, Anderson
   2009, reads them: the damped prior 1 + 0.9 (1.6123 - 1) = 1.5511 is checked in the log).
 
+### Stand-alone ensemble inflation: "Adaptive field" (2026-12-24)
+
+The lambda field of the adaptive inflation, applied by the stand-alone inflation application
+(`EnsembleInflation`: qg_ensemble_inflation.x, mpasjedi_rtpp.x) as a fourth method after
+Multiplicative, RTPP and RTPS, for EDA (members not updated by LocalEnsembleDA):
+```yaml
+inflation:
+- method: Adaptive field
+  input mean:                # lambda, as written by "adaptive inflation.output mean"
+    filename: ...
+    date: ...
+  variables: [x]             # the variables of the lambda field (default: the analysis
+                             # variables); others are not inflated
+  damping: 0.9               # lambda -> 1 + damping (lambda - 1) (default 1)
+- method: RTPS               # may follow
+  factor: 0.5
+```
+- States: x_i <- mean + sqrt(lambda) (x_i - mean). Increments: as Multiplicative with a field
+  factor f = sqrt(lambda): dxa_i <- f dxa_i + (f - 1) (xb'_i - mean(dxa)), so the analysis
+  perturbations are multiplied by f and the analysis mean is unchanged. Missing lambda: 1.
+- lambda is a prior inflation. For the consistent use, inflate the EDA background members (pass
+  them as the "analysis" ensemble, analysis type state) before the members' minimizations.
+  Applying it to the analysis perturbations is a posterior inflation and an approximation that
+  inflates somewhat more.
+- Checked from the output files: the perturbations equal sqrt(lambda) times the input ones to
+  2e-14 (increments) and 7e-13 (states, damped), and the mean is unchanged. QG tests:
+  `oops_qg_letkf_adaptive_inflation` (a 3D LETKF writes lambda) and then
+  `oops_qg_ens_inflation_adaptive_states` (EDA 4D-Var analyses, damped, followed by RTPS) and
+  `oops_qg_ens_inflation_adaptive_inc` (3D-Var EDA increments).
+
 ## Local particle filter in the LETKF framework (2026-12-16)
 
 `solver: LPF` (`LPFSolver.h`, weights in `LPFWeights.h`) derives from the deterministic LETKF

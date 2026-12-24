@@ -71,6 +71,8 @@ list( APPEND qg_testinput
   testinput/ens_hofx.yaml
   testinput/ens_infl_inc.yaml
   testinput/ens_infl_states.yaml
+  testinput/ens_infl_adaptive_inc.yaml
+  testinput/ens_infl_adaptive_states.yaml
   testinput/ens_mean_variance.yaml
   testinput/ens_recenter.yaml
   testinput/error_covariance.yaml
@@ -97,6 +99,7 @@ list( APPEND qg_testinput
   testinput/hybrid_linear_model_gen_ens.yaml
   testinput/increment.yaml
   testinput/letkf.yaml
+  testinput/letkf_adaptive_inflation.yaml
   testinput/letkf_crossvalid.yaml
   testinput/linear_model.yaml
   testinput/linear_obsoperator.yaml
@@ -190,6 +193,8 @@ list( APPEND qg_testoutput
   testoutput/ens_hofx.test
   testoutput/ens_infl_inc.test
   testoutput/ens_infl_states.test
+  testoutput/ens_infl_adaptive_inc.test
+  testoutput/ens_infl_adaptive_states.test
   testoutput/ens_mean_variance.test
   testoutput/ens_recenter.test
   testoutput/forecast.test
@@ -205,6 +210,7 @@ list( APPEND qg_testoutput
   testoutput/hybridgain_analysis.test
   testoutput/hybridgain_increment.test
   testoutput/letkf.test
+  testoutput/letkf_adaptive_inflation.test
   testoutput/letkf_crossvalid.test
   testoutput/make_obs_3d.test
   testoutput/make_obs_4d_12h.test
@@ -639,6 +645,19 @@ ecbuild_add_test( TARGET oops_qg_ens_inflation_states
                   COMMAND  qg_ensemble_inflation.x
                   TEST_DEPENDS oops_qg_gen_ens_pert_B oops_qg_eda_4dvar)
 
+# "Adaptive field": the adaptive inflation of a 3D LETKF (lambda at 06Z) applied by the
+# stand-alone inflation, to the EDA 4D-Var analysis states (06Z) and to the 3D-Var EDA
+# analysis increments (12Z, lambda of 06Z: test only)
+ecbuild_add_test( TARGET oops_qg_ens_inflation_adaptive_states
+                  ARGS testinput/ens_infl_adaptive_states.yaml
+                  COMMAND  qg_ensemble_inflation.x
+                  TEST_DEPENDS oops_qg_letkf_adaptive_inflation oops_qg_eda_4dvar)
+
+ecbuild_add_test( TARGET oops_qg_ens_inflation_adaptive_inc
+                  ARGS testinput/ens_infl_adaptive_inc.yaml
+                  COMMAND  qg_ensemble_inflation.x
+                  TEST_DEPENDS oops_qg_letkf_adaptive_inflation oops_qg_eda_3dvar_control_pert)
+
 ecbuild_add_test( TARGET oops_qg_rescale_ens_perts
                   ARGS testinput/rescale_ens_perts.yaml
                   COMMAND  qg_rescale_ens_perts.x
@@ -996,6 +1015,12 @@ ecbuild_add_test( TARGET oops_qg_letkf
                   ARGS testinput/letkf.yaml
                   COMMAND  qg_etkf.x
                   OMP 2
+                  TEST_DEPENDS oops_qg_make_obs_4d oops_qg_gen_ens_pert_B )
+
+# 3D LETKF with spatially varying adaptive inflation (writes lambda)
+ecbuild_add_test( TARGET oops_qg_letkf_adaptive_inflation
+                  ARGS testinput/letkf_adaptive_inflation.yaml
+                  COMMAND  qg_etkf.x
                   TEST_DEPENDS oops_qg_make_obs_4d oops_qg_gen_ens_pert_B )
 
 ecbuild_add_test( TARGET oops_qg_getkf

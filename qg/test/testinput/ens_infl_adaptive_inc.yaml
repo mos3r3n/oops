@@ -1,0 +1,43 @@
+geometry:
+  nx: 40
+  ny: 20
+  depths: [4500.0, 5500.0]
+background:
+  members:
+  - date: &date 2010-01-01T12:00:00Z
+    filename: Data/forecast.ens.1.2009-12-31T00:00:00Z.P1DT12H.nc
+  - date: *date
+    filename: Data/forecast.ens.2.2009-12-31T00:00:00Z.P1DT12H.nc
+  - date: *date
+    filename: Data/forecast.ens.3.2009-12-31T00:00:00Z.P1DT12H.nc
+  - date: *date
+    filename: Data/forecast.ens.4.2009-12-31T00:00:00Z.P1DT12H.nc
+analysis:
+  date: *date
+  members:
+  - date: *date
+    filename: Data/eda_3dvar_control_pert.mem001_full_increment.in.2010-01-01T12:00:00Z.nc
+  - date: *date
+    filename: Data/eda_3dvar_control_pert.mem002_full_increment.in.2010-01-01T12:00:00Z.nc
+  - date: *date
+    filename: Data/eda_3dvar_control_pert.mem003_full_increment.in.2010-01-01T12:00:00Z.nc
+  - date: *date
+    filename: Data/eda_3dvar_control_pert.mem004_full_increment.in.2010-01-01T12:00:00Z.nc
+analysis variables: [x]
+analysis type: "increment"
+# lambda of the 3D LETKF (letkf_adaptive_inflation, valid at 06Z: used at 12Z for the test)
+inflation:
+  - method: Adaptive field
+    input mean:
+      date: 2010-01-01T06:00:00Z
+      filename: Data/letkf_adaptive_inflation.mean.in.2010-01-01T06:00:00Z.nc
+output:
+  member pattern: %member%
+  zero padding: 3
+  datadir: Data
+  date: *date
+  exp: inflation_adaptive.%member%
+  type: in
+
+test:
+  reference filename: testoutput/ens_infl_adaptive_inc.test
