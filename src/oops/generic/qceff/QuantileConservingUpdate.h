@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "oops/generic/qceff/Beta.h"
 #include "oops/generic/qceff/Common.h"
 #include "oops/generic/qceff/Kde.h"
 #include "oops/generic/qceff/ProbitTransform.h"
@@ -53,6 +54,10 @@ inline Status update(const std::vector<double> & yb, const double yo, const doub
   if (dist.prior == Prior::Normal) return detail::normalUpdate(yb, yo, r, ya);
   if (dist.prior == Prior::RankHistogram) return rankHistogramUpdate(yb, yo, r, dist, ya);
   if (dist.prior == Prior::Kde) return kdeUpdate(yb, yo, r, dist, ya);
+  if (dist.prior == Prior::Beta || dist.prior == Prior::Uniform) {
+    return betaUpdate(yb, yo, r, dist.prior == Prior::Uniform, dist.bound, dist.upperBound, ya,
+                      nquad);
+  }
 
   // members at the bound and the continuous part, x = y - bound > 0
   const double b = dist.bound;

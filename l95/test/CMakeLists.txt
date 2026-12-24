@@ -150,6 +150,7 @@ list( APPEND l95_test_input
   testinput/qceff_gamma.yaml
   testinput/qceff_kde.yaml
   testinput/qceff_normal.yaml
+  testinput/qceff_beta.yaml
   testinput/qceff_probit.yaml
   testinput/qceff_rhf.yaml
   testinput/sequential_enkf.yaml
@@ -280,6 +281,7 @@ list( APPEND l95_testoutput
   testoutput/sequential_enkf_sec.test
   testoutput/qceff_rhf.test
   testoutput/qceff_probit.test
+  testoutput/qceff_beta.test
   testoutput/qceff_kde.test
   testoutput/qceff_gamma.test
   testoutput/lpf.test
@@ -1144,6 +1146,12 @@ ecbuild_add_test( TARGET test_l95_qceff_rhf
 ecbuild_add_test( TARGET test_l95_qceff_probit
                   COMMAND l95_letkf.x
                   ARGS testinput/qceff_probit.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+# QCEFF with beta priors on [-20, 30] and beta probit transforms of the state
+ecbuild_add_test( TARGET test_l95_qceff_beta
+                  COMMAND l95_letkf.x
+                  ARGS testinput/qceff_beta.yaml
                   TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
 
 # QCEFF with the kernel density estimate prior (DART kde_distribution_mod)

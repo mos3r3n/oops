@@ -84,10 +84,15 @@ bool patchObs(const T &, std::vector<bool> &, std::false_type) {return false;}
 ///     state transform: rank histogram  # probit transform of the state: rank histogram
 ///                                      # (default) or kde (DART kde_distribution_mod;
 ///                                      # observations: as their QCEFF prior)
-///     state bounds:                    # lower bounds of state variables (probit regression)
+///     state bounds:                    # bounded state variables (probit regression)
 ///     - variables: [qrain, qsnow, qgraupel]
 ///       lower bound: 0.0
 ///       bound tolerance: 0.0           # default 0 (exact equality, as DART)
+///     - variables: [cloud_area_fraction_in_atmosphere_layer]
+///       transform: beta                # rank histogram | kde (default: state transform,
+///       lower bound: 0.0               #   lower bound only) | beta | uniform (DART
+///       upper bound: 1.0               #   probit_transform_mod, on [lower, upper], default
+///                                      #   [0, 1]; beta: moments fit, uniform if none)
 ///     sampling error correction:       # optional (Anderson 2012, DART)
 ///       table file: Data/sampling_error_correction_table.nc   # DART's table, with an
 ///                                      # entry for the ensemble size
@@ -169,31 +174,30 @@ class SequentialEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   /// Called once after the loop over all observations (statistics of derived classes)
   virtual void finalizeUpdate() {}
 
-  /// Lower bound of the observations of obs space \p jspace, for the probit transform
-  virtual bool obsLowerBound(const size_t /*jspace*/, double & /*bound*/,
-                             double & /*tolerance*/) const {return false;}
-
-  /// Probit transform of the observations of obs space \p jspace: KDE (true) or rank
-  /// histogram (false)
-  virtual bool obsTransformKde(const size_t /*jspace*/) const {return false;}
+  /// Probit transform (kind and bounds) of the observations of obs space \p jspace;
+  /// default: rank histogram without bound
+  virtual qceff::TransformSpec obsTransform(const size_t /*jspace*/) const {
+    return qceff::TransformSpec();
+  }
 
  private:
   struct StateBound {
     std::vector<std::string> variables;
-    double bound;
-    double tolerance;
+    qceff::TransformSpec spec;
   };
 
-  /// Lower bound of the state variable \p var for the probit transform
-  bool stateLowerBound(const std::string & var, double & bound, double & tol) const {
+  /// Probit transform of the state variable \p var: its "state bounds" entry, or the
+  /// "state transform" without bound
+  qceff::TransformSpec stateTransform(const std::string & var) const {
     for (const StateBound & sb : stateBounds_) {
       if (std::find(sb.variables.begin(), sb.variables.end(), var) != sb.variables.end()) {
-        bound = sb.bound;
-        tol = sb.tolerance;
-        return true;
+        return sb.spec;
       }
     }
-    return false;
+    qceff::TransformSpec spec;
+    spec.kind = stateKde_ ? qceff::TransformSpec::Kind::Kde :
+                            qceff::TransformSpec::Kind::RankHistogram;
+    return spec;
   }
 
   bool orderByLocation_;
@@ -243,8 +247,34 @@ SequentialEnsembleSolver<MODEL, OBS>::SequentialEnsembleSolver(ObsSpaces_ & obsp
   }
   if (seq.has("state bounds")) {
     for (const eckit::LocalConfiguration & bc : seq.getSubConfigurations("state bounds")) {
-      stateBounds_.push_back({bc.getStringVector("variables"), bc.getDouble("lower bound"),
-                              bc.getDouble("bound tolerance", 0.0)});
+      qceff::TransformSpec spec;
+      const std::string kind = bc.getString("transform", stateTransform);
+      if (kind == "rank histogram" || kind == "kde") {
+        spec.kind = kind == "kde" ? qceff::TransformSpec::Kind::Kde :
+                                    qceff::TransformSpec::Kind::RankHistogram;
+        if (bc.has("upper bound")) {
+          throw eckit::BadValue("sequential: 'state bounds.upper bound' needs 'transform: beta'"
+                                " or 'uniform' (the rank histogram and KDE have a lower bound "
+                                "only)");
+        }
+        spec.hasBound = true;
+        spec.bound = bc.getDouble("lower bound");
+        spec.tol = bc.getDouble("bound tolerance", 0.0);
+      } else if (kind == "beta" || kind == "uniform") {
+        // on [lower bound, upper bound], default [0, 1] (DART: the standard beta)
+        spec.kind = kind == "beta" ? qceff::TransformSpec::Kind::Beta :
+                                     qceff::TransformSpec::Kind::Uniform;
+        spec.hasBound = true;
+        spec.bound = bc.getDouble("lower bound", 0.0);
+        spec.upper = bc.getDouble("upper bound", 1.0);
+        if (!(spec.upper > spec.bound)) {
+          throw eckit::BadValue("sequential: 'state bounds': upper bound must exceed the lower");
+        }
+      } else {
+        throw eckit::BadValue("sequential: 'state bounds.transform' must be 'rank histogram', "
+                              "'kde', 'beta' or 'uniform'");
+      }
+      stateBounds_.push_back({bc.getStringVector("variables"), spec});
     }
   }
   if (!stateBounds_.empty() && !probit_) {
@@ -582,17 +612,15 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     util::Timer timer(classname(), "probitTransforms");
     obsT.resize(nobs_local);
     std::vector<double> full(nmem), z(nmem);
-    size_t nactive = 0;
+    size_t nactive = 0, nobsFallback = 0;
     for (int j = 0; j < nobs_local; ++j) {
       const double pmean = yb.col(j).template cast<double>().mean();
       const double ybar = yo(j) - omb(j);
       for (Eigen::Index i = 0; i < nmem; ++i) full[i] = ybar + (yb(i, j) - pmean);
-      double bound = 0.0, tol = 0.0;
-      const bool hasBound = this->obsLowerBound(obsSpaceOf[j], bound, tol);
-      if (obsT[j].fit(this->obsTransformKde(obsSpaceOf[j]), full.data(), full.size(), hasBound,
-                      bound, tol)) {
+      if (obsT[j].fit(this->obsTransform(obsSpaceOf[j]), full.data(), full.size())) {
         obsT[j].priorProbit(full.data(), full.size(), z.data());
         ++nactive;
+        if (obsT[j].fellBack()) ++nobsFallback;
       } else {
         z = full;
       }
@@ -603,7 +631,7 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     meanInc = std::make_unique<IncrementSet_>(this->geometry_, ana_pert.variables(),
                                               this->xbmean_);
     stateT.resize(gridIters.size());
-    size_t nstate = 0, nstateActive = 0;
+    size_t nstate = 0, nstateActive = 0, nstateFallback = 0;
     for (size_t ig = 0; ig < gridIters.size(); ++ig) {
       stateT[ig].resize(ntimes);
       for (size_t itime = 0; itime < ntimes; ++itime) {
@@ -613,16 +641,12 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
         // variable of each value at this grid point
         const LocalIncrement gp = ana_pert(itime, 0).getLocal(gridIters[ig]);
         const std::vector<int> & varlens = gp.getVarLens();
-        std::vector<bool> hasBound(X.rows(), false);
-        std::vector<double> bound(X.rows(), 0.0), tol(X.rows(), 0.0);
+        std::vector<qceff::TransformSpec> spec(X.rows());
         size_t row = 0;
         for (size_t jv = 0; jv < varlens.size(); ++jv) {
-          double b = 0.0, t = 0.0;
-          const bool hb = stateLowerBound(gp.getVars()[jv].name(), b, t);
+          const qceff::TransformSpec s = stateTransform(gp.getVars()[jv].name());
           for (int jl = 0; jl < varlens[jv] && row < static_cast<size_t>(X.rows()); ++jl) {
-            hasBound[row] = hb;
-            bound[row] = b;
-            tol[row] = t;
+            spec[row] = s;
             ++row;
           }
         }
@@ -630,9 +654,10 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
         for (Eigen::Index iv = 0; iv < X.rows(); ++iv) {
           for (Eigen::Index i = 0; i < nmem; ++i) full[i] = X(iv, i) + M(iv, 0);
           qceff::ProbitTransform & T = stateT[ig][itime][iv];
-          if (T.fit(stateKde_, full.data(), full.size(), hasBound[iv], bound[iv], tol[iv])) {
+          if (T.fit(spec[iv], full.data(), full.size())) {
             T.priorProbit(full.data(), full.size(), z.data());
             ++nstateActive;
+            if (T.fellBack()) ++nstateFallback;
           } else {
             z = full;
           }
@@ -641,11 +666,17 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
         }
       }
     }
-    size_t counts[4] = {nactive, static_cast<size_t>(nobs_local), nstateActive, nstate};
+    size_t counts[6] = {nactive, static_cast<size_t>(nobs_local), nstateActive, nstate,
+                        nobsFallback, nstateFallback};
     for (size_t & c : counts) comm.allReduceInPlace(c, eckit::mpi::sum());
     Log::info() << "Probit transforms: " << counts[0] << " of " << counts[1]
                 << " observations, " << counts[2] << " of " << counts[3]
                 << " state values (the others have no prior spread)" << std::endl;
+    if (counts[4] + counts[5] > 0) {
+      Log::info() << "Probit transforms: beta replaced by uniform (moments admit no beta) for "
+                  << counts[4] << " observations and " << counts[5] << " state values"
+                  << std::endl;
+    }
   }
 
   // one broadcast per observation: prior (perturbations, or full probit values), increments

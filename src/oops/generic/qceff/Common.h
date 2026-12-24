@@ -24,7 +24,7 @@ namespace qceff {
 // Priors, settings and the normal-distribution helpers of the quantile-conserving filters.
 
 
-enum class Prior {Normal, Gamma, Lognormal, RankHistogram, Kde};
+enum class Prior {Normal, Gamma, Lognormal, RankHistogram, Kde, Beta, Uniform};
 
 struct Distribution {
   Prior prior = Prior::RankHistogram;
@@ -35,6 +35,7 @@ struct Distribution {
   bool exactLikelihood = false;  ///< rank histogram: exact normal likelihood instead of the
                                  ///< DART approximation (likelihood at the members)
   double boundTolerance = 0.0;   ///< members <= bound + tolerance are at the bound
+  double upperBound = 1.0;       ///< upper bound (beta, uniform: on [bound, upperBound])
 };
 
 enum class Status {Updated = 0, NoSpread, AllAtBound, Fallback, NStatus};
@@ -55,8 +56,10 @@ inline Prior priorFromString(const std::string & name) {
   if (name == "lognormal") return Prior::Lognormal;
   if (name == "rank histogram" || name == "rhf") return Prior::RankHistogram;
   if (name == "kde") return Prior::Kde;
+  if (name == "beta") return Prior::Beta;
+  if (name == "uniform") return Prior::Uniform;
   throw std::runtime_error("qceff: unknown prior '" + name +
-                           "' (rank histogram, kde, normal, gamma or lognormal)");
+                           "' (rank histogram, kde, normal, gamma, lognormal, beta or uniform)");
 }
 
 namespace detail {

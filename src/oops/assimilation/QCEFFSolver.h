@@ -48,6 +48,10 @@ namespace oops {
 ///     - name: Precipitation
 ///       prior: gamma                    # parametric: lower bound default 0,
 ///       point mass at bound: true       #   point mass at bound default false
+///     - name: Cloud fraction
+///       prior: beta                     # bounded on both sides: beta (moments fit; uniform
+///       lower bound: 0.0                #   if the moments admit none) or uniform, on
+///       upper bound: 1.0                #   [lower, upper], default [0, 1]
 ///     # bound tolerance: members <= bound + tolerance are at the bound (default 0)
 ///     quadrature points: 2000           # default 2000
 /// \endcode
@@ -77,15 +81,20 @@ class QCEFFSolver : public SequentialEnsembleSolver<MODEL, OBS> {
 
   void finalizeUpdate() override;
 
-  bool obsTransformKde(const size_t jspace) const override {
-    return dist_[jspace].prior == qceff::Prior::Kde;
-  }
-
-  bool obsLowerBound(const size_t jspace, double & bound, double & tol) const override {
-    if (!dist_[jspace].hasBound) return false;
-    bound = dist_[jspace].bound;
-    tol = dist_[jspace].boundTolerance;
-    return true;
+  /// the observation prior's kind and bounds: KDE, beta or uniform as the prior; else the
+  /// rank histogram with the prior's lower bound
+  qceff::TransformSpec obsTransform(const size_t jspace) const override {
+    const qceff::Distribution & d = dist_[jspace];
+    qceff::TransformSpec spec;
+    spec.kind = d.prior == qceff::Prior::Kde ? qceff::TransformSpec::Kind::Kde :
+                d.prior == qceff::Prior::Beta ? qceff::TransformSpec::Kind::Beta :
+                d.prior == qceff::Prior::Uniform ? qceff::TransformSpec::Kind::Uniform :
+                qceff::TransformSpec::Kind::RankHistogram;
+    spec.hasBound = d.hasBound;
+    spec.bound = d.bound;
+    spec.tol = d.boundTolerance;
+    spec.upper = d.upperBound;
+    return spec;
   }
 
  private:
@@ -140,11 +149,16 @@ QCEFFSolver<MODEL, OBS>::QCEFFSolver(ObsSpaces_ & obspaces, const Geometry_ & ge
     const std::string prior = d.prior == qceff::Prior::Normal ? "normal (EAKF)" :
                               d.prior == qceff::Prior::Gamma ? "gamma" :
                               d.prior == qceff::Prior::Lognormal ? "lognormal" :
-                              d.prior == qceff::Prior::Kde ? "kde" : "rank histogram";
+                              d.prior == qceff::Prior::Kde ? "kde" :
+                              d.prior == qceff::Prior::Beta ? "beta" :
+                              d.prior == qceff::Prior::Uniform ? "uniform" : "rank histogram";
     Log::info() << "  " << obspaces[jj].obsname() << ": " << prior;
     if (d.hasBound) {
       Log::info() << ", lower bound " << d.bound
                   << (d.pointMass ? ", point mass at the bound" : "");
+      if (d.prior == qceff::Prior::Beta || d.prior == qceff::Prior::Uniform) {
+        Log::info() << ", upper bound " << d.upperBound;
+      }
     }
     Log::info() << (found[jj] ? "" : " (default)") << std::endl;
   }
@@ -175,6 +189,18 @@ qceff::Distribution QCEFFSolver<MODEL, OBS>::readDistribution(const eckit::Confi
       throw eckit::BadValue("qceff: 'likelihood' must be 'ensemble' (DART) or 'exact'");
     }
     d.exactLikelihood = like == "exact";
+  } else if (d.prior == qceff::Prior::Beta || d.prior == qceff::Prior::Uniform) {
+    // bounded on both sides, default [0, 1] (DART: the standard beta); members outside are
+    // taken at the bounds and members at a bound stay there
+    d.hasBound = true;
+    d.bound = c.getDouble("lower bound", 0.0);
+    d.upperBound = c.getDouble("upper bound", 1.0);
+    if (!(d.upperBound > d.bound)) {
+      throw eckit::BadValue("qceff: 'upper bound' must exceed 'lower bound'");
+    }
+    if (c.getBool("point mass at bound", false)) {
+      throw eckit::BadValue("qceff: no point mass with a beta or uniform prior");
+    }
   } else if (d.prior == qceff::Prior::Normal) {
     if (c.has("lower bound") || c.getBool("point mass at bound", false)) {
       throw eckit::BadValue("qceff: a normal prior has no bound");

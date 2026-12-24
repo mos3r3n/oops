@@ -595,6 +595,47 @@ oops keeps a subset (sizes 3-10, 20) for its tests in `src/test/testinput`. Chec
 DART's own get_correction_from_table (compiled from DART v11.27.1, same table) to 1e-14 in
 `oops_generic_sampling_error_correction`; L95 test `sequential_enkf_sec`.
 
+### QCEFF: beta and uniform distributions, bounded on both sides (2026-12-24)
+
+For fractions and concentrations (cloud fraction, sea-ice concentration, soil moisture):
+```yaml
+local ensemble DA:
+  solver: QCEFF
+  qceff:
+    obs spaces:
+    - name: Cloud fraction
+      prior: beta            # or uniform; on [lower bound, upper bound], default [0, 1]
+  sequential:
+    probit regression: true
+    state bounds:
+    - variables: [cloud_area_fraction_in_atmosphere_layer]
+      transform: beta        # or uniform (also: rank histogram, kde with a lower bound)
+      lower bound: 0.0
+      upper bound: 1.0
+```
+- Probit transforms (`qceff::BoundedTransform`): DART `probit_transform_mod` to_probit_beta /
+  to_probit_uniform; beta parameters by moments (DART beta_alpha_beta). DART supports the
+  standard beta on [0, 1] only; here any [lower, upper]. If the moments admit no beta (variance
+  >= mean (1 - mean)) the uniform transform is used, counted in the log. Members outside the
+  bounds are taken at the bounds; quantiles are kept within [1e-16, 1 - 1e-16], so members at
+  a bound have finite probits; values always map back into the bounds.
+- Observation prior `beta` / `uniform` (`qceff::betaUpdate`): not in DART, which has the beta
+  as a transform only (no beta increment filter). Quantile-conserving update of the fitted beta
+  times the normal likelihood, integrated in the logit of t = (y - lower) / (upper - lower)
+  (smooth at both bounds), as the gamma prior; members stay within the bounds.
+- Beta CDF: DART's continued fraction (incomplete_beta). Inverse: bracketed bisection and
+  Newton (always in [0, 1], to about machine precision), not DART's rootfinding_mod inv_cdf.
+- Checked against DART v11.27.1 compiled here (`oops_generic_qceff_beta`): moments fit, CDF and
+  probits equal to ~1e-15. DART's inverse beta CDF fails for alpha < 1 in the lower tail: it
+  returns values below 0 (e.g. beta(0.3, 7) at q = 0.001: -0.042; a member 0.002 of a fitted
+  beta(0.43, 6.9) maps back to -0.0068), and loses accuracy in the far tails (beta(0.5, 0.5) at
+  q = 1e-10: 1.2e-11 instead of 2.5e-20), from an absolute tolerance eps^0.75 on the quantile.
+  The test checks the oops inverse by its residual there, and against DART where DART is right.
+- Uniform prior update against the exact truncated-normal posterior, beta prior update against
+  an independent fine quadrature (1e-4). L95 test `qceff_beta` (beta priors and state
+  transforms on [-20, 30]: with bounds this wide the beta is nearly normal, and the analysis is
+  close to the EAKF's).
+
 Memory (2026-12-16): a probit transform keeps only the transform in use (rank histogram or KDE),
 nothing for values without prior spread, and the rank histogram frees its member-order
 quantiles after the prior probits (it keeps the sorted members and their quantiles: 2n doubles

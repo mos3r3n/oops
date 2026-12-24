@@ -284,6 +284,7 @@ list(
   oops/generic/SimpleLinearModelMultiresolution.h
   oops/generic/SimpleLinearModelResidualForm.h
   oops/generic/ParticleFilterTransform.h
+  oops/generic/qceff/Beta.h
   oops/generic/qceff/Common.h
   oops/generic/qceff/Kde.h
   oops/generic/qceff/ProbitTransform.h
@@ -703,6 +704,7 @@ if(BUILD_TESTING)
     test/mpi/mpi.h
 
     test/generic/fft_multiple.h
+    test/generic/QceffBeta.h
     test/generic/SamplingErrorCorrection.h
     test/generic/GlobalInterpolator.h
     test/generic/LocalInterpolator.h
@@ -749,6 +751,7 @@ if(BUILD_TESTING)
     test/testinput/parameters.yaml
     test/testinput/parallelfieldsetio.yaml
     test/testinput/pushstringvector.yaml
+    test/testinput/qceff_beta.yaml
     test/testinput/random.yaml
     test/testinput/sampling_error_correction.yaml
     test/testinput/sampling_error_correction_table.nc
@@ -1036,6 +1039,11 @@ if(BUILD_TESTING)
   ecbuild_add_test( TARGET  oops_fft_multiple
                     SOURCES test/generic/fft_multiple.cc
                     ARGS    "test/testinput/fft_multiple.yaml"
+                    LIBS    oops )
+
+  ecbuild_add_test( TARGET  oops_generic_qceff_beta
+                    SOURCES test/generic/QceffBeta.cc
+                    ARGS    "test/testinput/qceff_beta.yaml"
                     LIBS    oops )
 
   ecbuild_add_test( TARGET  oops_generic_sampling_error_correction
