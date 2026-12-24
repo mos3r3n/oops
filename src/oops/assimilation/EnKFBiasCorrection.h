@@ -634,9 +634,17 @@ class EnKFBiasCorrection {
       const size_t nobs = d.size();
       ASSERT(ev.size() == nobs);
       Eigen::VectorXd pk(bk.npred);
+      size_t nnopred = 0;   // assimilated observations rejected: a predictor is missing
       for (size_t i = 0; i < nobs; ++i) {
         const size_t k0 = (i % bk.nvars) * bk.npred;
-        if (!predictors(bk, i, pk)) continue;
+        if (!predictors(bk, i, pk)) {
+          // its bias can be neither corrected nor accounted for in its error: not assimilated
+          // (it was left out of the coefficient update, and was assimilated uncorrected)
+          if (iv[i] != miss && d[i] != miss) ++nnopred;
+          iv[i] = miss;
+          d[i] = miss;
+          continue;
+        }
         if (correct && d[i] != miss) {
           const double corr = pk.dot(bk.db.segment(k0, bk.npred));
           d[i] -= corr;
@@ -661,14 +669,15 @@ class EnKFBiasCorrection {
         if (ev[i] != miss && ev[i] > 0.0) ev[i] = std::sqrt(ev[i] * ev[i] + add);
       }
       size_t kd = 0;
-      if (correct) omb[jj].deserialize(d, kd);
+      omb[jj].deserialize(d, kd);   // (corrected, and the rejected observations missing)
+      kd = 0;
+      invVarR[jj].deserialize(iv, kd);
       if (inflate) {
-        kd = 0;
-        invVarR[jj].deserialize(iv, kd);
         kd = 0;
         err.deserialize(ev, kd);
         R[jj].update(err);
       }
+      comm.allReduceInPlace(nnopred, eckit::mpi::sum());
       comm.allReduceInPlace(maxRatio, eckit::mpi::max());
       comm.allReduceInPlace(sumCorr, eckit::mpi::sum());
       comm.allReduceInPlace(ncorr, eckit::mpi::sum());
@@ -690,7 +699,15 @@ class EnKFBiasCorrection {
                     << " on average (absolute)";
       }
       if (inflate) Log::info() << ", largest error ratio " << maxRatio;
+      if (nnopred > 0) {
+        Log::info() << "; " << nnopred << " observations not assimilated (missing predictor)";
+      }
       Log::info() << std::endl;
+      if (nnopred > 0) {
+        Log::warning() << "EnKF bias correction, " << name << ": " << nnopred
+                       << " observations with a missing predictor are not assimilated"
+                       << std::endl;
+      }
     }
   }
 
