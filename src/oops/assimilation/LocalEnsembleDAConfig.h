@@ -157,6 +157,12 @@ inline void checkConfiguration(const eckit::Configuration & config) {
       fail("'" + ext + "' does not work with 'use nerger regulation'");
     }
   }
+  if (led.has("cross validation") && solver == "Deterministic GETKF") {
+    // the splitter is set up (for the Stochastic GETKF, which shares the constructor), but
+    // the deterministic weights do not use it: the analysis would be without cross validation
+    fail("'cross validation' is not implemented in the Deterministic GETKF; use the "
+         "Stochastic GETKF or the Deterministic LETKF, or remove it");
+  }
   if (led.has("local observation selection") && !sparse) {
     fail("'local observation selection' needs 'sparse localization: true'");
   }
