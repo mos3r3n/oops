@@ -271,6 +271,12 @@ class LocalEnsembleSolver {
     applyAssimilatedMask(mask);
     return mask;
   }
+  /// \brief The members' H(x) perturbations (raw, members x serial values) and the inverse
+  /// observation-error variances of the assimilated observations (missing elsewhere), after
+  /// computeHofX and the EnKF bias correction: the observations of the preemptive forecast with
+  /// flow-dependent localization.
+  const DeparturesEnsemble_ & obsPerturbations() const {ASSERT(Yb_); return *Yb_;}
+  const Departures_ & assimilatedInverseVariance() const {ASSERT(invVarR_); return *invVarR_;}
   bool useLinearObserver() const { return useLinearObserver_; }
   bool useControl() const { return useControl_; }
 

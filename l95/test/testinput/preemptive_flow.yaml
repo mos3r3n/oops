@@ -1,0 +1,77 @@
+# Preemptive forecasts as preemptive_letkf.yaml with flow-dependent localization (Brook, Bishop
+# and Protat 2026): one gain-form ETKF for all observations with the modulated ensemble of the
+# smoothed members, the localization from the H(x) and from the forecast at its own time. L95
+# points sit at longitudes 0 to 1 degree (about 111 km): 2.8 km apart, smoothed over 6 km.
+time window:
+  begin: 2010-01-01T21:00:00Z
+  length: PT6H
+
+geometry:
+  resol: 40
+
+background:
+  members from template:
+    template:
+      date: 2010-01-02T00:00:00Z
+      filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+    pattern: %mem%
+    nmembers: 5
+
+observations:
+  observers:
+  - obs error:
+      covariance model: diagonal
+    obs localizations:
+      - lengthscale: .1
+    obs space:
+      obsdatain:          # written by preemptive_letkf0_da.yaml: hofx0_<i>, EffectiveError0
+        obsfile: Data/preemptive_letkf0_da.2010-01-02T00:00:00Z.obt
+    obs operator: {}
+
+driver:
+  update obs config with geometry info: false
+
+local ensemble DA:
+  solver: Deterministic LETKF
+  inflation:
+    rtps: 0.5
+    rtpp: 0.5
+    mult: 1.1
+
+preemptive:
+  localization: flow
+  flow:
+    smoothing scale: 6.
+    smoothing epsilon: 0.01
+    rtbf: 0.1
+  forecasts:
+  - ensemble:
+      members from template:
+        template:
+          date: 2010-01-02T03:00:00Z
+          filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1DT3H.l95
+        pattern: %mem%
+        nmembers: 5
+    verification:
+      date: 2010-01-02T03:00:00Z
+      filename: Data/efso_truth.fc.2010-01-02T00:00:00Z.PT3H.l95
+    from analysis:
+      date: 2010-01-02T03:00:00Z
+      filename: Data/preemptive_letkf_mean.fc.2010-01-02T00:00:00Z.PT3H.l95
+    output:
+      mean:
+        datadir: Data
+        date: 2010-01-02T03:00:00Z
+        exp: preemptive_flow.%{member}%
+        type: fc
+  - ensemble:
+      members from template:
+        template:
+          date: 2010-01-02T00:00:00Z
+          filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+        pattern: %mem%
+        nmembers: 5
+
+test:
+  reference filename: testoutput/preemptive_flow.test
+  float relative tolerance: 1.0e-4

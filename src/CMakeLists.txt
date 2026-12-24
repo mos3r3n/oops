@@ -97,6 +97,7 @@ list(
   oops/assimilation/ObsPatchGeometry.h
   oops/assimilation/PCG.h
   oops/assimilation/PCGMinimizer.h
+  oops/assimilation/PreemptiveFlow.h
   oops/assimilation/PreemptiveUpdate.h
   oops/assimilation/PFF.h
   oops/assimilation/PLanczos.h
@@ -658,6 +659,7 @@ if(BUILD_TESTING)
     test/TestFixture.h
 
     test/assimilation/EFSOReduction.h
+    test/assimilation/PreemptiveFlow.h
     test/assimilation/ETKF.h
     test/assimilation/FullGMRES.h
     test/assimilation/rotmat.h
@@ -1203,6 +1205,17 @@ if(BUILD_TESTING)
   ecbuild_add_test( TARGET  oops_assimilation_efso_reduction
                     MPI     4
                     SOURCES test/assimilation/EFSOReduction.cc
+                    ARGS    "test/testinput/empty.yaml"
+                    LIBS    oops )
+
+  ecbuild_add_test( TARGET  oops_assimilation_preemptive_flow_1pe
+                    SOURCES test/assimilation/PreemptiveFlow.cc
+                    ARGS    "test/testinput/empty.yaml"
+                    LIBS    oops )
+
+  ecbuild_add_test( TARGET  oops_assimilation_preemptive_flow
+                    MPI     4
+                    SOURCES test/assimilation/PreemptiveFlow.cc
                     ARGS    "test/testinput/empty.yaml"
                     LIBS    oops )
 

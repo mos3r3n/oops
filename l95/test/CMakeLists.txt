@@ -141,6 +141,7 @@ list( APPEND l95_test_input
   testinput/preemptive_enkfbc0.yaml
   testinput/preemptive_enkfbc0_da.yaml
   testinput/preemptive_fc_from_analysis.yaml
+  testinput/preemptive_flow.yaml
   testinput/preemptive_getkf0.yaml
   testinput/preemptive_getkf0_da.yaml
   testinput/preemptive_letkf.yaml
@@ -276,6 +277,7 @@ list( APPEND l95_testoutput
   testoutput/makeobspert.test
   testoutput/preemptive_enkfbc0.test
   testoutput/preemptive_fc_from_analysis.test
+  testoutput/preemptive_flow.test
   testoutput/preemptive_getkf0.test
   testoutput/preemptive_letkf.test
   testoutput/preemptive_letkf0.test
@@ -1014,6 +1016,13 @@ ecbuild_add_test( TARGET oops_l95_preemptive_fc_from_analysis
 ecbuild_add_test( TARGET oops_l95_preemptive_letkf
                   COMMAND l95_preemptive.x
                   ARGS testinput/preemptive_letkf.yaml
+                  TEST_DEPENDS oops_l95_preemptive_letkf0_da oops_l95_efso_truth
+                               oops_l95_preemptive_fc_from_analysis )
+
+# preemptive forecasts with flow-dependent localization (Brook, Bishop and Protat 2026)
+ecbuild_add_test( TARGET oops_l95_preemptive_flow
+                  COMMAND l95_preemptive.x
+                  ARGS testinput/preemptive_flow.yaml
                   TEST_DEPENDS oops_l95_preemptive_letkf0_da oops_l95_efso_truth
                                oops_l95_preemptive_fc_from_analysis )
 
