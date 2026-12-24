@@ -100,6 +100,23 @@ namespace oops {
   Eigen::MatrixXf LETKF_pertWeights(const Eigen::VectorXf &,
                                     const Eigen::MatrixXf &);
 
+  /// \brief Diagonal of the GETKF perturbation weights in the eigenbasis of
+  /// Yb * R^{-1} * Yb^T + (nens - 1) * I / infl (Bishop et al. 2017, eq. 29, with prior
+  /// inflation rho = infl): (1 - s^{-1/2}) / ((nens - 1) Gamma), where s = eival / (nens - 1)
+  /// and Gamma = s - 1 / rho the eigenvalue of Yb R^{-1} Yb^T / (nens - 1).
+  /// \details Computed as the sum of
+  ///   rho / (s (sqrt(rho) + s^{-1/2}))   regular as Gamma -> 0, kept for every direction;
+  ///   (1 - sqrt(rho)) / Gamma            zero without inflation, otherwise singular as
+  ///                                      Gamma -> 0: only where Gamma is above the rounding
+  ///                                      level of the eigenvalues (n eps max(s)), as a
+  ///                                      pseudo-inverse. Directions with Gamma at that level are
+  ///                                      the unobserved ones (Yb^T c = 0), whose contribution is
+  ///                                      zero; in single precision their rounding error times
+  ///                                      1 / Gamma would otherwise dominate the update.
+  /// Both are divided by (nens - 1). Output: the diagonal (size of eival).
+  Eigen::VectorXf GETKF_pertWeightsDiagonal(const Eigen::VectorXf & eival, const float norm,
+                                            const float infl);
+
   /// \brief Compute GETKF weights applied to a model perturbation field.
   /// \details
   /// Input:
@@ -122,20 +139,8 @@ namespace oops {
     const int nens = YbOrig.rows();
     const float norm = 1.0 / (nens - 1.0);
 
-    // Identity
-    const int nana = Yb.rows();
-    const Eigen::VectorXf I = Eigen::VectorXf::Constant(nana, 1.0);
-
-    // Account for division by zero than occurs when an eigenvalue
-    // is exactly equal to 1 / (infl * norm).
-    const Eigen::VectorXf eivalmI = (eival - I / (infl * norm)).cwiseAbs();
-    const Eigen::VectorXf epsilon = Eigen::VectorXf::Constant(nana, 1.0e-6);
-    const Eigen::VectorXf eivalmIsafe =
-      (eivalmI.array() < epsilon.array()).select(epsilon, eivalmI);
-
     // (I - Gamma^{-1/2} / (nens - 1)) * (Gamma - (nens - 1) I / rho)
-    const Eigen::VectorXf diag = (I - (norm * eival).cwiseInverse().cwiseAbs().cwiseSqrt()).
-      cwiseProduct(eivalmIsafe.cwiseInverse());
+    const Eigen::VectorXf diag = oops::GETKF_pertWeightsDiagonal(eival, norm, infl);
 
     // C ((I - Gamma^{-1/2} / (nens - 1)) * (Gamma - (nens - 1) I / rho)) C^T
     const Eigen::MatrixXf scaledCCT = eivec * diag.asDiagonal() * eivec.transpose();
@@ -192,19 +197,8 @@ namespace oops {
     const int nhat = excludedProjection.cols();
     const float norm = 1.0 / (nhat - 1.0);
 
-    // Identity
-    const Eigen::VectorXf I = Eigen::VectorXf::Constant(nhat, 1.0);
-
-    // Account for division by zero than occurs when an eigenvalue
-    // is exactly equal to 1 / (infl * norm).
-    const Eigen::VectorXf eivalmI = (eival - I / (infl * norm)).cwiseAbs();
-    const Eigen::VectorXf epsilon = Eigen::VectorXf::Constant(nhat, 1.0e-6);
-    const Eigen::VectorXf eivalmIsafe =
-        (eivalmI.array() < epsilon.array()).select(epsilon, eivalmI);
-
     // (I - Gamma^{-1/2} / (nens - 1)) * (Gamma - (nens - 1) I / rho)
-    const Eigen::VectorXf diag = (I - (norm * eival).cwiseInverse().cwiseAbs().cwiseSqrt()).
-                                cwiseProduct(eivalmIsafe.cwiseInverse());
+    const Eigen::VectorXf diag = oops::GETKF_pertWeightsDiagonal(eival, norm, infl);
 
     // C ((I - Gamma^{-1/2} / (nens - 1)) * (Gamma - (nens - 1) I / rho)) C^T
     const Eigen::MatrixXf scaledCCT = eivec * diag.asDiagonal() * eivec.transpose();

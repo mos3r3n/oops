@@ -6,8 +6,10 @@
  *
  */
 
+#include <algorithm>
 #include <cfloat>
 #include <chrono>
+#include <cmath>
 #include <utility>
 
 #include "oops/assimilation/ETKFLinearAlgebra.h"
@@ -48,6 +50,30 @@ namespace oops {
   Eigen::MatrixXf ETKF_Pa(const Eigen::VectorXf & eival,
                           const Eigen::MatrixXf & eivec) {
     return eivec * eival.cwiseInverse().asDiagonal() * eivec.transpose();
+  }
+
+  Eigen::VectorXf GETKF_pertWeightsDiagonal(const Eigen::VectorXf & eival, const float norm,
+                                            const float infl) {
+    const Eigen::Index n = eival.size();
+    Eigen::VectorXf diag(n);
+    if (n == 0) return diag;
+    const double rho = infl;
+    const double sqrtRho = std::sqrt(rho);
+    // s = eival / (nens - 1) >= 1 / rho; rounding level of the eigenvalues (as a
+    // pseudo-inverse cut-off): n eps max(s)
+    const double smax = static_cast<double>(norm) * eival.cwiseAbs().maxCoeff();
+    const double tol = static_cast<double>(n) * FLT_EPSILON * smax;
+    const double sfloor = std::max(1.0 / rho, static_cast<double>(FLT_MIN));
+    for (Eigen::Index k = 0; k < n; ++k) {
+      const double s = std::max(static_cast<double>(norm) * eival(k), sfloor);
+      const double gamma = s - 1.0 / rho;   // eigenvalue of Yb R^-1 Yb^T / (nens - 1)
+      // regular part: (sqrt(rho) - s^-1/2) / Gamma
+      double d = rho / (s * (sqrtRho + 1.0 / std::sqrt(s)));
+      // singular part (inflation only), on the observed directions
+      if (rho != 1.0 && gamma > tol) d += (1.0 - sqrtRho) / gamma;
+      diag(k) = static_cast<float>(d * norm);
+    }
+    return diag;
   }
 
   Eigen::MatrixXf LETKF_pertWeights(const Eigen::VectorXf & eival,

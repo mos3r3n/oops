@@ -139,7 +139,7 @@ real(r_kind),allocatable,dimension(:,:) :: work3,evecs
 real(r_single),allocatable,dimension(:,:) :: swork2,pa,swork3,shxens
 real(r_single),allocatable,dimension(:) :: swork1
 real(r_kind),allocatable,dimension(:) :: rrloc,evals,gammapI,gamma_inv
-real(r_kind) eps
+real(r_kind) eps,gtol,sqrtrho
 integer(i_kind) :: nanal,ierr,lwork,liwork
 !for LAPACK dsyevr
 integer(i_kind) isuppz(2*nanals)
@@ -215,6 +215,19 @@ enddo
 
 ! gammapI used in calculation of posterior cov in ensemble space
 gammapI = evals+1.0/mult_infl
+! 1/Gamma for the perturbation weights (getkf) only where Gamma is above the rounding level of
+! the eigenvalues, n eps max(Gamma + 1/mult_infl) (pseudo-inverse cut-off, relative: an
+! absolute eps does not scale with precise observations). The others are the unobserved
+! directions, whose contribution is zero; with mult_infl /= 1 their rounding error times
+! 1/Gamma would dominate the update.
+gtol = max(eps, real(nanals,r_kind)*epsilon(0.0_r_single)*maxval(gammapI))
+do nanal=1,nanals
+   if (evals(nanal) > gtol) then
+      gamma_inv(nanal) = 1./evals(nanal)
+   else
+      gamma_inv(nanal) = 0.0_r_kind
+   endif
+enddo
 deallocate(evals)
 
 ! create HZ^T R**-1/2 
@@ -280,11 +293,16 @@ if (denkf) then
    ! wts_ensperts = -0.5 Pa (HZ)^ T R**-1/2 HXprime
    pa = 0.5*pa
 else
-   gammapI = sqrt(1.0/gammapI)
+   ! (1 - (Gamma+1/rho)**-1/2) / Gamma, rho = mult_infl, s = Gamma + 1/rho, as the sum of
+   !   rho / (s (sqrt(rho) + s**-1/2))   regular as Gamma -> 0, every direction
+   !   (1 - sqrt(rho)) / Gamma           zero without inflation, singular as Gamma -> 0: only
+   !                                     on the observed directions (gamma_inv)
+   sqrtrho = sqrt(real(mult_infl,r_kind))
+   gammapI = mult_infl/(gammapI*(sqrtrho + 1.0_r_kind/sqrt(gammapI))) + &
+             (1.0_r_kind - sqrtrho)*gamma_inv
 !$OMP PARALLEL DO PRIVATE(nanal)
    do nanal=1,nanals
-      swork3(nanal,:) = &
-      evecs(nanal,:)*(1.-gammapI(:))*gamma_inv(:)
+      swork3(nanal,:) = evecs(nanal,:)*gammapI(:)
    enddo
 !$OMP END PARALLEL DO
    ! swork2 still contains eigenvectors, over-write pa

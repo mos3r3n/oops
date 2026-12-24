@@ -10,6 +10,8 @@
 
 #include <Eigen/Dense>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -36,8 +38,8 @@ namespace test {
     // nobs. Only public facing function is localInverseMultiply as that is all the linear
     // algebra tests use.
    public:
-    explicit ObsErrorBogus(const int& nobs)
-      : invVarR(Eigen::VectorXd::LinSpaced(nobs, 1.0, nobs)) {}
+    explicit ObsErrorBogus(const int& nobs, const double scale = 1.0)
+      : invVarR(scale * Eigen::VectorXd::LinSpaced(nobs, 1.0, nobs)) {}
     Eigen::MatrixXd localInverseMultiply(const Eigen::MatrixXf & zz) const {
       Eigen::MatrixXf zzRinv(zz.rows(), zz.cols());
       for (int ii = 0; ii < zz.rows(); ++ii) {
@@ -361,6 +363,73 @@ namespace test {
     compareWeights(wa_Gsvd, wa_Gevd, Wa_Gsvd, Wa_Gevd);
   }
 
+  /// GETKF perturbation weights with prior multiplicative inflation, against a double-precision
+  /// reference. More modulated columns than local observations, so that A = Y R^-1 Y^T +
+  /// (N-1)/rho I has unobserved directions (eigenvalue (N-1)/rho), and precise observations.
+  /// The weights there used to be (1 - sqrt(rho)) / Gamma with Gamma at the rounding level:
+  /// errors of order one in single precision for rho != 1 (both the Eigen and the Fortran core).
+  void GETKFInflation() {
+    srand(2);
+    const int nobs = 5, nens = 10, neig = 3, nana = nens * neig;
+    const double scale = 100.0;   // inverse variances 100 ... 500
+    const Eigen::VectorXd dy = Eigen::VectorXd::Random(nobs);
+    const Eigen::MatrixXf YbOrig = Eigen::MatrixXf::Random(nens, nobs);
+    const Eigen::MatrixXf Yb = Eigen::MatrixXf::Random(nana, nobs);
+    const Eigen::VectorXd invVarR = scale * Eigen::VectorXd::LinSpaced(nobs, 1.0, nobs);
+    const ObsErrorBogus R(nobs, scale);
+    const double eps = std::numeric_limits<double>::epsilon();
+
+    for (const double rho : {1.0, 1.1, 1.3}) {
+      // reference in double precision: (1 - s^-1/2) / Gamma, s = Gamma + 1/rho, without the
+      // singular part (1 - sqrt(rho)) / Gamma on the unobserved directions (Gamma at rounding)
+      const Eigen::MatrixXd Y = Yb.cast<double>();
+      const Eigen::MatrixXd YRinv = Y * invVarR.asDiagonal();
+      Eigen::MatrixXd A = YRinv * Y.transpose();
+      A.diagonal().array() += (nens - 1.0) / rho;
+      const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(A);
+      const Eigen::VectorXd s = es.eigenvalues() / (nens - 1.0);
+      const double tol = nana * eps * s.cwiseAbs().maxCoeff();
+      Eigen::VectorXd diag(nana);
+      for (int k = 0; k < nana; ++k) {
+        const double gamma = s(k) - 1.0 / rho;
+        diag(k) = rho / (s(k) * (std::sqrt(rho) + 1.0 / std::sqrt(s(k))));
+        if (gamma > tol) diag(k) += (1.0 - std::sqrt(rho)) / gamma;
+        diag(k) /= (nens - 1.0);
+      }
+      const Eigen::MatrixXd WaRef = -es.eigenvectors() * diag.asDiagonal() *
+          es.eigenvectors().transpose() * YRinv * YbOrig.cast<double>().transpose();
+      const Eigen::VectorXd waRef = es.eigenvectors() *
+          es.eigenvalues().cwiseInverse().asDiagonal() * es.eigenvectors().transpose() *
+          YRinv * dy;
+
+      // Eigen core
+      Eigen::VectorXf wa(nana);
+      Eigen::MatrixXf Wa(nana, nens);
+      oops::detGETKF_computeWeights(dy.cast<float>(), Yb, YbOrig, R, static_cast<float>(rho),
+                                    false, wa, Wa);
+      // Fortran core
+      Eigen::VectorXf wa_f(nana);
+      Eigen::MatrixXf Wa_f(nana, nens);
+      Eigen::MatrixXf Yb_f = Yb;
+      const Eigen::MatrixXf YbOrig_f = YbOrig;
+      const Eigen::VectorXf dy_f = dy.cast<float>();
+      const Eigen::VectorXf invVarR_f = invVarR.cast<float>();
+      oops::letkf_core_f90(nobs, Yb_f.data(), YbOrig_f.data(), dy_f.data(), wa_f.data(),
+                           Wa_f.data(), invVarR_f.data(), nana, neig, 0, 0, 1,
+                           static_cast<float>(rho));
+
+      const double errEigen = (Wa.cast<double>() - WaRef).norm() / WaRef.norm();
+      const double errFortran = (Wa_f.cast<double>() - WaRef).norm() / WaRef.norm();
+      const double errMean = (wa.cast<double>() - waRef).norm() / waRef.norm();
+      oops::Log::info() << "GETKF perturbation weights, mult " << rho
+                        << ": relative error Eigen " << errEigen << ", Fortran " << errFortran
+                        << "; mean weights (Eigen) " << errMean << std::endl;
+      EXPECT(errEigen < 1.0e-3);
+      EXPECT(errFortran < 1.0e-3);
+      EXPECT(errMean < 1.0e-3);
+    }
+  }
+
   void test_ETKF(const eckit::LocalConfiguration & conf) {
     // Test array sizes
 
@@ -378,6 +447,9 @@ namespace test {
 
     // svd vs eigendecomposition test
     eigendecompositionWithSVD(nobs, nens, neig);
+
+    // GETKF with prior multiplicative inflation
+    GETKFInflation();
   }
 
   class ETKF : public oops::Test {
