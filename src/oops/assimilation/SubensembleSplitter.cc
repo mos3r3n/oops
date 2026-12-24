@@ -8,13 +8,75 @@
 #include "oops/assimilation/SubensembleSplitter.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <numeric>
 #include <random>
+#include <utility>
 
 #include "eckit/exception/Exceptions.h"
 
 #include "oops/util/Logger.h"
 
 namespace oops {
+
+namespace {
+
+// Portable shuffle of a sequence with seed \p seed.
+// std::default_random_engine, std::uniform_int_distribution and std::shuffle are
+// implementation-defined: from the same seed libstdc++ (GCC) and libc++ (Clang) give
+// different permutations, so the random subensembles differed between platforms. This is
+// the libstdc++ algorithm, spelled out (engine minstd_rand0, its default_random_engine, fully
+// specified by the standard; uniform integers by rejection and division; Fisher-Yates
+// drawing two swap positions at a time when n^2 fits in the engine's range), so GCC builds
+// keep the subensembles they had and every platform now gets the same ones.
+class PortableShuffle {
+ public:
+  explicit PortableShuffle(const size_t seed)
+    : rng_(static_cast<std::uint_fast32_t>(seed % 2147483647u)) {}
+  // (a seed of 0 mod 2^31-1 gives the default state 1, as minstd_rand0::seed does)
+
+  template <typename T>
+  void operator()(std::vector<T> & v) {
+    const std::uint64_t n = v.size();
+    if (n == 0) return;
+    if (range_ / n >= n) {
+      std::uint64_t i = 1;
+      if (n % 2 == 0) {
+        std::swap(v[i], v[uniform(1)]);
+        ++i;
+      }
+      while (i != n) {
+        const std::uint64_t b0 = i + 1;
+        const std::uint64_t b1 = b0 + 1;
+        const std::uint64_t x = uniform(b0 * b1 - 1);
+        std::swap(v[i], v[x / b1]);
+        ++i;
+        std::swap(v[i], v[x % b1]);
+        ++i;
+      }
+    } else {
+      for (std::uint64_t i = 1; i != n; ++i) std::swap(v[i], v[uniform(i)]);
+    }
+  }
+
+ private:
+  /// Uniform integer in [0, b]
+  std::uint64_t uniform(const std::uint64_t b) {
+    const std::uint64_t erange = b + 1;
+    const std::uint64_t scaling = range_ / erange;
+    const std::uint64_t past = erange * scaling;
+    std::uint64_t r;
+    do {
+      r = static_cast<std::uint64_t>(rng_()) - std::minstd_rand0::min();
+    } while (r >= past);
+    return r / scaling;
+  }
+
+  std::minstd_rand0 rng_;
+  static constexpr std::uint64_t range_ = std::minstd_rand0::max() - std::minstd_rand0::min();
+};
+
+}  // namespace
 
 // -----------------------------------------------------------------------------
 
@@ -73,9 +135,8 @@ void SubensembleSplitter::split() {
   if (splittingMethod_ == "Contiguous") {
     contiguousPartition(indices);
   } else if (splittingMethod_ == "Random") {
-    std::default_random_engine rng;
-    rng.seed(seed_);
-    std::shuffle(std::begin(indices), std::end(indices), rng);
+    PortableShuffle shuffle(seed_);
+    shuffle(indices);
     contiguousPartition(indices);
   } else {
     oops::Log::error() << "Splitting method '" << splittingMethod_ << "' not implemented\n";
