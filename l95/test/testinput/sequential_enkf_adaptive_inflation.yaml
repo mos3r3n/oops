@@ -1,0 +1,58 @@
+time window:
+  begin: 2010-01-01T21:00:00Z
+  length: PT6H
+
+geometry:
+  resol: 40
+
+# use 3D for middle of the window
+background:
+  members from template:
+    template:
+      date: &date 2010-01-02T00:00:00Z
+      filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+    pattern: %mem%
+    nmembers: 5
+
+observations:
+  observers:
+  - obs error:
+      covariance model: diagonal
+    obs localizations:
+      - lengthscale: 0.1
+      # NOTE: increase lengthscale if we want this similar to LETKF
+    obs space:
+      obsdatain:
+        obsfile: Data/truth3d.2010-01-02T00:00:00Z.obt
+      obsdataout:
+        obsfile: Data/sequential_enkf_adaptive_inflation.2010-01-02T00:00:00Z.obt
+    obs operator: {}
+
+driver:
+  do test prints: true
+
+local ensemble DA:
+  solver: EAKF
+  # the adaptive inflation of letkf_adaptive_inflation (its posterior) as the prior
+  adaptive inflation:
+    method: anderson 2009
+    damping: 0.9
+    sd lower bound: 0.1
+    input mean:
+      date: *date
+      filename: Data/letkf_adaptive_inflation.mean.an.2010-01-02T00:00:00Z.PT0S.l95
+    input sd:
+      date: *date
+      filename: Data/letkf_adaptive_inflation.sd.an.2010-01-02T00:00:00Z.PT0S.l95
+  inflation:
+    rtps: 0.5
+
+output:
+  datadir: Data
+  date: *date
+  exp: enkf.%{member}%
+  type: an
+
+test:
+  reference filename: testoutput/sequential_enkf_adaptive_inflation.test
+  test output filename: testoutput/sequential_enkf_adaptive_inflation.out

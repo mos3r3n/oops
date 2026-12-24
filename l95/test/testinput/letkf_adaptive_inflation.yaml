@@ -1,0 +1,100 @@
+time window:
+  begin: 2010-01-01T21:00:00Z
+  length: PT6H
+
+geometry:
+  resol: 40
+
+# use 3D for middle of the window
+background:
+  members from template:
+    template:
+      date: &date 2010-01-02T00:00:00Z
+      filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+    pattern: %mem%
+    nmembers: 5
+
+observations:
+  observers:
+  - obs error:
+      covariance model: diagonal
+    obs localizations:
+      - lengthscale: .1
+    obs space:
+      obsdatain:
+        obsfile: Data/truth3d.2010-01-02T00:00:00Z.obt
+      obsdataout:
+        obsfile: Data/letkf_adaptive_inflation.2010-01-02T00:00:00Z.obt
+    obs operator: {}
+
+driver:
+  save prior mean: true
+  save posterior mean: true
+  save posterior mean increment: true
+  save posterior ensemble increments: true
+  save prior variance: true
+  save posterior variance: true
+  update obs config with geometry info: false
+
+local ensemble DA:
+  solver: Deterministic LETKF
+  # spatially varying adaptive inflation (DART inf_flavor 5) in place of a multiplicative
+  # inflation; its output is the input of sequential_enkf_adaptive_inflation
+  adaptive inflation:
+    method: enhanced
+    initial mean: 1.0
+    initial sd: 0.6
+    damping: 0.9
+    output mean:
+      datadir: Data
+      date: *date
+      exp: letkf_adaptive_inflation.mean
+      type: an
+    output sd:
+      datadir: Data
+      date: *date
+      exp: letkf_adaptive_inflation.sd
+      type: an
+  inflation:
+    rtps: 0.5
+
+output:
+  datadir: Data
+  date: *date
+  exp: letkf_adaptive_inflation.%{member}%
+  type: an
+
+output increment:
+  datadir: Data
+  date: *date
+  exp: letkf_adaptive_inflation.increment.%{member}%
+  type: an
+
+output ensemble increments:
+  datadir: Data
+  date: *date
+  exp: letkf_adaptive_inflation.increment.%{member}%
+  type: an
+
+output mean prior:
+  datadir: Data
+  date: *date
+  exp: letkf_adaptive_inflation.xbmean.%{member}%
+  type: an
+
+output variance prior:
+  datadir: Data
+  date: *date
+  exp: letkf_adaptive_inflation.xbvar.%{member}%
+  type: an
+
+output variance posterior:
+  datadir: Data
+  date: *date
+  exp: letkf_adaptive_inflation.xavar.%{member}%
+  type: an
+
+test:
+  reference filename: testoutput/letkf_adaptive_inflation.test
+  test output filename: testoutput/letkf_adaptive_inflation.out
+  float relative tolerance: 5.0e-5

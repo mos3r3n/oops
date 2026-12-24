@@ -12,6 +12,7 @@ endfunction(CREATE_SYMLINK)
 
 list(
   APPEND oops_src_files
+  oops/assimilation/AdaptiveInflation.h
   oops/assimilation/AugmentedLocalEnsembleSolver.h
   oops/assimilation/augmented/Hybrid.h
   oops/assimilation/augmented/ParticleFilter.h
@@ -704,6 +705,7 @@ if(BUILD_TESTING)
     test/mpi/mpi.h
 
     test/generic/fft_multiple.h
+    test/generic/AdaptiveInflation.h
     test/generic/QceffBeta.h
     test/generic/SamplingErrorCorrection.h
     test/generic/GlobalInterpolator.h
@@ -751,6 +753,7 @@ if(BUILD_TESTING)
     test/testinput/parameters.yaml
     test/testinput/parallelfieldsetio.yaml
     test/testinput/pushstringvector.yaml
+    test/testinput/adaptive_inflation.yaml
     test/testinput/qceff_beta.yaml
     test/testinput/random.yaml
     test/testinput/sampling_error_correction.yaml
@@ -1039,6 +1042,11 @@ if(BUILD_TESTING)
   ecbuild_add_test( TARGET  oops_fft_multiple
                     SOURCES test/generic/fft_multiple.cc
                     ARGS    "test/testinput/fft_multiple.yaml"
+                    LIBS    oops )
+
+  ecbuild_add_test( TARGET  oops_generic_adaptive_inflation
+                    SOURCES test/generic/AdaptiveInflation.cc
+                    ARGS    "test/testinput/adaptive_inflation.yaml"
                     LIBS    oops )
 
   ecbuild_add_test( TARGET  oops_generic_qceff_beta

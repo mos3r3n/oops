@@ -107,6 +107,7 @@ list( APPEND l95_test_input
   testinput/increment.yaml
   testinput/letkf_gsi.yaml
   testinput/letkf.yaml
+  testinput/letkf_adaptive_inflation.yaml
   testinput/letkf_enkfbc.yaml
   testinput/lpf.yaml
   testinput/letkf_svd.yaml
@@ -154,6 +155,7 @@ list( APPEND l95_test_input
   testinput/qceff_probit.yaml
   testinput/qceff_rhf.yaml
   testinput/sequential_enkf.yaml
+  testinput/sequential_enkf_adaptive_inflation.yaml
   testinput/sequential_enkf_sec.yaml
   testinput/simplifiedl95_DRGMRESR.yaml
   testinput/simplifiedl95_DRIPCG.yaml
@@ -258,6 +260,7 @@ list( APPEND l95_testoutput
   testoutput/hofx3d.test
   testoutput/hofx3d_for_getkf.test
   testoutput/letkf.test
+  testoutput/letkf_adaptive_inflation.test
   testoutput/letkf_linearobserver_crossvalid.test
   testoutput/letkf_perturbed_linearobserver.test
   testoutput/letkf_perturbed_linearobserver_crossvalid.test
@@ -278,6 +281,7 @@ list( APPEND l95_testoutput
   testoutput/preemptive_letkf0.test
   testoutput/truth.test
   testoutput/sequential_enkf.test
+  testoutput/sequential_enkf_adaptive_inflation.test
   testoutput/sequential_enkf_sec.test
   testoutput/qceff_rhf.test
   testoutput/qceff_probit.test
@@ -904,6 +908,12 @@ ecbuild_add_test( TARGET oops_l95_efso_truth
                   ARGS testinput/efso_truth.yaml
                   TEST_DEPENDS oops_l95_truth )
 
+# spatially varying adaptive inflation (DART inf_flavor 5); output read by the EAKF below
+ecbuild_add_test( TARGET oops_l95_letkf_adaptive_inflation
+                  COMMAND l95_letkf.x
+                  ARGS testinput/letkf_adaptive_inflation.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
 ecbuild_add_test( TARGET oops_l95_efso_letkf
                   COMMAND l95_efso.x
                   ARGS testinput/efso_letkf.yaml
@@ -1123,6 +1133,12 @@ ecbuild_add_test( TARGET test_l95_sequential_enkf
                   COMMAND l95_letkf.x
                   ARGS testinput/sequential_enkf.yaml
                   TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+# EAKF with the adaptive inflation (Anderson 2009) from the LETKF one as prior
+ecbuild_add_test( TARGET test_l95_sequential_enkf_adaptive_inflation
+                  COMMAND l95_letkf.x
+                  ARGS testinput/sequential_enkf_adaptive_inflation.yaml
+                  TEST_DEPENDS oops_l95_letkf_adaptive_inflation )
 
 # EAKF with sampling error correction (Anderson 2012), DART's table (sizes 3-10, 20)
 ecbuild_add_test( TARGET test_l95_sequential_enkf_sec

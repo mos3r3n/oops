@@ -641,6 +641,59 @@ nothing for values without prior spread, and the rank histogram frees its member
 quantiles after the prior probits (it keeps the sorted members and their quantiles: 2n doubles
 per transformed value).
 
+## Spatially varying adaptive inflation, all solvers (2026-12-24)
+
+DART's spatially varying adaptive prior inflation (adaptive_inflate_mod, filter inf_flavor 2:
+Anderson 2009, Tellus 61A; inf_flavor 5: El Gharamti 2018, MWR 146, inverse-gamma prior), for
+the LETKF, GETKF, EAKF and QCEFF alike:
+```yaml
+local ensemble DA:
+  adaptive inflation:
+    method: enhanced          # enhanced (El Gharamti 2018, default) or anderson 2009
+    initial mean: 1.0         # without input files (DART inf_initial; default 1)
+    initial sd: 0.6           # (inf_sd_initial; default 0.6)
+    damping: 0.9              # lambda -> 1 + damping (lambda - 1) before use (inf_damping)
+    lower bound: 1.0          # inf_lower_bound (default 1)
+    upper bound: 100.0        # inf_upper_bound (default 1e6)
+    sd lower bound: 0.6       # inf_sd_lower_bound (default 0: the sd can shrink)
+    sd max change: 1.05       # inf_sd_max_change (enhanced; default 1.05)
+    input mean: {...}         # the previous cycle's output (Increment read configuration)
+    input sd: {...}
+    output mean: {...}        # Increment write configuration
+    output sd: {...}
+```
+- Fields: lambda and its sd are increments on the analysis variables (one value per state
+  value, as DART's inflation copies). Cycling: write them (`output mean`/`output sd`), read
+  them next cycle (`input mean`/`input sd`).
+- Use (prior inflation, `AdaptiveInflation::inflate`): before the H(x) of the members, each
+  member is inflated about the mean by sqrt(lambda) after the damping; the H(x) perturbations
+  are then those of the inflated ensemble, as in DART. Any `inflation.mult` of the solver
+  comes on top (normally leave it at 1). RTPS/RTPP after the update are unchanged and can be
+  combined (DART: adaptive prior with RTPS posterior, the recommended set-up).
+- Update (`LocalEnsembleSolver::updateAdaptiveInflation`, the same for all solvers): at every
+  grid point each local observation updates each state value's lambda in turn with DART's
+  update_varying_state_space_inflation: gamma = rho |corr(x, y)| (rho: the localization factor
+  of the solver's obs localization; corr: the prior ensemble correlation), the obs prior
+  variance deflated by (1 + gamma (sqrt(lambda_applied) - 1))^2, the innovation y - mean H(x),
+  and the obs error variance (assimilated observations only). Difference from DART: DART's observations see the obs priors updated by the
+  earlier observations; here all use the background H(x), as the LETKF does. The results
+  therefore depend on the solver only through the localization, not through the update itself.
+- The Bayesian step is DART's code line by line (bayes_cov_inflate, linear_bayes,
+  enh_linear_bayes, change_GA_IG, the densities, solve_quadratic and the bounds); checked
+  against DART v11.27.1 compiled here on 80 cases (both methods, the bounds and the sd lower
+  bound hit) to 1e-12 (`oops_generic_adaptive_inflation`).
+- One change from DART: the root of the linearized mode equation. DART takes the root closer
+  to the prior lambda; for a large innovation that root can lie where the linearized
+  likelihood is negative, and lambda then drops, to the lower bound, instead of rising.
+  Example: El Gharamti, lambda 1.25, sd 0.5, innovation 10, prior variance 1, obs error
+  variance 0.5, gamma 1. DART gives 0.84, which is then held at the lower bound of 1; the
+  valid root is 2.25. Here only roots with a positive linearized likelihood (and lambda > 0) are
+  taken, which agrees with DART wherever DART's root is valid (all 80 cases). Far larger
+  innovations make the likelihood underflow, and lambda is then left unchanged, as in DART.
+- 3D only (one time slot). L95 tests: `oops_l95_letkf_adaptive_inflation` (enhanced, from
+  1.0/0.6, writes the fields) and `test_l95_sequential_enkf_adaptive_inflation` (EAKF, Anderson
+  2009, reads them: the damped prior 1 + 0.9 (1.6123 - 1) = 1.5511 is checked in the log).
+
 ## Local particle filter in the LETKF framework (2026-12-16)
 
 `solver: LPF` (`LPFSolver.h`, weights in `LPFWeights.h`) derives from the deterministic LETKF

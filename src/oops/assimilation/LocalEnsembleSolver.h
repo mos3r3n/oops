@@ -24,6 +24,7 @@
 #include "eckit/config/LocalConfiguration.h"
 #include "eckit/exception/Exceptions.h"
 #include "eckit/mpi/Comm.h"
+#include "oops/assimilation/AdaptiveInflation.h"
 #include "oops/assimilation/EFSOCalculator.h"
 #include "oops/assimilation/EFSOMovingLocalization.h"
 #include "oops/assimilation/EnKFBiasCorrection.h"
@@ -145,6 +146,18 @@ class LocalEnsembleSolver {
   /// update background ensemble \p bg to analysis ensemble \p an for all points on this PE
   virtual void measurementUpdate(const IncrementSet_ & bg,
                                  IncrementSet_ & an);
+
+  /// Spatially varying adaptive prior inflation ("local ensemble DA.adaptive inflation",
+  /// AdaptiveInflation): the Bayesian update of the inflation fields of \p infl at every grid
+  /// point of this task from the local observations, with the prior (inflated) ensemble
+  /// perturbations \p bg and their H(x) perturbations, as DART filter_assim with inf_flavor 2
+  /// or 5 (prior inflation). The same for every solver, before or after measurementUpdate:
+  /// at a grid point the local observations update each state value's inflation in turn
+  /// (serial order of the obs spaces), with the localization factor rho and the prior
+  /// correlation of the observation and the value, gamma = rho |corr|. Unlike DART, where each
+  /// observation's prior is the one after the earlier observations, all observations use the
+  /// background H(x) (as the LETKF uses them).
+  void updateAdaptiveInflation(const IncrementSet_ & bg, AdaptiveInflation<MODEL> & infl) const;
 
   /// Hook called once on every task at the start of measurementUpdate(bg, an), after all
   /// innovations (including those of a control member) and masks are final. Solvers can use it
@@ -647,6 +660,66 @@ LocalEnsembleSolver<MODEL, OBS>::computeNergerLocalR(
   return nergerBeta;
 }
 
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void LocalEnsembleSolver<MODEL, OBS>::updateAdaptiveInflation(const IncrementSet_ & bg,
+                                                              AdaptiveInflation<MODEL> & infl)
+                                                              const {
+  ASSERT(Yb_ && invVarR_);
+  if (bg.time_size() != 1) {
+    throw eckit::NotImplemented("adaptive inflation: one time slot (3D) only", Here());
+  }
+  const int nens = static_cast<int>(bg.ens_size());
+  if (nens < 2) throw eckit::BadValue("adaptive inflation needs two members or more", Here());
+  const inflation::Settings & set = infl.settings();
+  const double miss = util::missingValue<double>();
+  size_t npoints = 0, nupdates = 0;
+  Eigen::MatrixXd X;
+  for (GeometryIterator_ i = geometry_.begin(); i != geometry_.end(); ++i) {
+    Departures_ locvector(this->obspaces_);
+    locvector.ones();
+    this->obsloc().computeLocalization(i, locvector);
+    this->applyAssimilatedMask(locvector);
+    const Eigen::VectorXd rho = locvector.packEigen(locvector);
+    if (rho.size() == 0) continue;
+    const Eigen::VectorXd dy = omb_.packEigen(locvector);
+    const Eigen::VectorXd iv = invVarR_->packEigen(locvector);
+    const Eigen::MatrixXd Yb = Yb_->packEigen(locvector).template cast<double>();  // nens x nobs
+    bg.packEigen(X, i, 0);                                                         // nvals x nens
+    LocalIncrement gpMean = infl.mean().getLocal(i);
+    LocalIncrement gpSd = infl.sd().getLocal(i);
+    const LocalIncrement gpBase = infl.applied().getLocal(i);
+    std::vector<double> lm = gpMean.getVals(), ls = gpSd.getVals();
+    const std::vector<double> & lb = gpBase.getVals();
+    ASSERT(lm.size() == static_cast<size_t>(X.rows()) && ls.size() == lm.size());
+    ++npoints;
+    for (Eigen::Index jv = 0; jv < X.rows(); ++jv) {
+      if (lm[jv] == miss || ls[jv] == miss || lb[jv] == miss) continue;
+      const Eigen::VectorXd xp = X.row(jv).transpose().array() - X.row(jv).mean();
+      const double xvar = xp.squaredNorm();
+      if (!(xvar > 0.0)) continue;
+      for (Eigen::Index k = 0; k < rho.size(); ++k) {
+        if (!(rho(k) > 0.0) || !(iv(k) > 0.0)) continue;
+        const Eigen::VectorXd yp = Yb.col(k).array() - Yb.col(k).mean();
+        const double yvar = yp.squaredNorm();
+        if (!(yvar > 0.0)) continue;
+        const double correl = std::max(-1.0, std::min(1.0, xp.dot(yp) / std::sqrt(xvar * yvar)));
+        inflation::updateVarying(set, lm[jv], ls[jv], lb[jv], 0.0, yvar / (nens - 1.0),
+                                 dy(k), 1.0 / iv(k), nens, rho(k), correl);
+        ++nupdates;
+      }
+    }
+    gpMean.setVals(lm);
+    gpSd.setVals(ls);
+    infl.mean().setLocal(gpMean, i);
+    infl.sd().setLocal(gpSd, i);
+  }
+  Log::info() << "Adaptive inflation: " << nupdates << " updates at " << npoints
+              << " grid points with observations (this task)" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
 
 template <typename MODEL, typename OBS>
 void LocalEnsembleSolver<MODEL, OBS>::measurementUpdate

@@ -20,6 +20,7 @@
 #include "eckit/config/LocalConfiguration.h"
 #include "eckit/config/YAMLConfiguration.h"
 #include "eckit/exception/Exceptions.h"
+#include "oops/assimilation/AdaptiveInflation.h"
 #include "oops/assimilation/instantiateLocalEnsembleSolverFactory.h"
 #include "oops/assimilation/LocalEnsembleSolver.h"
 #include "oops/assimilation/ObsPatchGeometry.h"
@@ -180,6 +181,18 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
                   << std::endl;
     }
 
+    // spatially varying adaptive prior inflation: the prior ensemble is inflated by sqrt(lambda)
+    // about its mean (the analysis variables) before its H(x), as DART prior inflation
+    std::unique_ptr<AdaptiveInflation<MODEL>> adaptiveInflation;
+    if (fullConfig.has("local ensemble DA.adaptive inflation")) {
+      adaptiveInflation = std::make_unique<AdaptiveInflation<MODEL>>(
+          *geometry, incvars, ens_xx.times()[0],
+          eckit::LocalConfiguration(fullConfig, "local ensemble DA.adaptive inflation"));
+      adaptiveInflation->inflate(ens_xx, bkg_mean);
+      Log::info() << "LocalEnsembleDA: prior ensemble inflated by the adaptive inflation"
+                  << std::endl;
+    }
+
     util::printRunStats("LocalEnsembleDA before solver ctor");
 
     // set up solver
@@ -255,6 +268,12 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
     // EnKF bias correction (observers with "obs bias.enkf bc"): coefficient update and the
     // inflation of their observation errors, before the update
     solver->enkfBiasCorrection();
+
+    // adaptive inflation update from the prior ensemble (the update only reads it)
+    if (adaptiveInflation) {
+      solver->updateAdaptiveInflation(bkg_pert, *adaptiveInflation);
+      adaptiveInflation->write();
+    }
 
     solver->measurementUpdate(bkg_pert, ana_pert);
 
