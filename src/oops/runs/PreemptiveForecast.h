@@ -323,6 +323,35 @@ class PreemptiveForecast : public Application {
       Log::warning() << "Preemptive flow localization: the adaptive inflation of the "
                      << "assimilation is not applied" << std::endl;
     }
+    // size of the eigenproblem in the modulated-ensemble space: N(N+1)(N+2)/6
+    const size_t nmod = nens * (nens + 1) * (nens + 2) / 6;
+    if (nmod > 20000) {
+      throw eckit::UserError("preemptive.flow: " + std::to_string(nens) + " members give " +
+                             std::to_string(nmod) + " modulated members, too many (at most "
+                             "48 members)", Here());
+    }
+    // the H(x) smoothing needs the neighbours of every observation on its task
+    const double smoothKm = fp.smoothingScale.value();
+    const std::vector<eckit::LocalConfiguration> observers =
+        fullConfig.getSubConfiguration("observations").getSubConfigurations("observers");
+    for (const auto & ob : observers) {
+      const std::string dist = ob.getString("obs space.distribution.name", "RoundRobin");
+      const std::string name = ob.getString("obs space.name", "");
+      if (comm.size() > 1 && smoothKm > 0.0 && dist != "Halo" &&
+          dist != "InefficientDistribution") {
+        throw eckit::UserError("preemptive.flow: obs space " + name + " has distribution " +
+                               dist + ": the H(x) smoothing needs 'Halo' (halo size of at "
+                               "least 2.2 x smoothing scale) or 'InefficientDistribution'",
+                               Here());
+      }
+      if (dist == "Halo" && smoothKm > 0.0 &&
+          ob.getDouble("obs space.distribution.halo size", 0.0) <
+            3.0 * preemptive::flow::kKernelStd * smoothKm * 1000.0) {
+        Log::warning() << "Preemptive flow localization: obs space " << name << ": halo size "
+                       << "below 3 x 0.72 x smoothing scale, the H(x) near the patch edges "
+                       << "are smoothed with part of their neighbours" << std::endl;
+      }
+    }
     const double miss = util::missingValue<double>();
     const Eigen::MatrixXf & Yb = solver.obsPerturbations().data();   // members x serial
     ASSERT(static_cast<size_t>(Yb.rows()) == nens);
@@ -440,6 +469,12 @@ class PreemptiveForecast : public Application {
       if (!meanOnly) obs.rhs.row(k).tail(nens) = ypert.row(r) / err[r];
     }
     util::Timer timer("oops::PreemptiveForecast", "flowSolve");
+    size_t nobsAll = nown;
+    comm.allReduceInPlace(nobsAll, eckit::mpi::sum());
+    if (nobsAll > nmod) {
+      Log::info() << "Preemptive flow localization: " << nmod << " x " << nmod << " matrix, "
+                  << 8.0e-9 * nmod * nmod << " GB on every task" << std::endl;
+    }
     pf::Solution sol = pf::solve(obs, nens, comm);
     Log::info() << "Preemptive flow localization: " << sol.nobs << " observations, "
                 << sol.triples.size() << " modulated members, eigenproblem in the "
