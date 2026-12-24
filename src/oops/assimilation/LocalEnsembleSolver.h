@@ -287,15 +287,16 @@ class LocalEnsembleSolver {
   void readUpdateObsErrors(const size_t iteration) {
     const std::string group = "EffectiveError" + std::to_string(iteration);
     for (size_t jj = 0; jj < obspaces_.size(); ++jj) {
-      std::unique_ptr<ObsVector<OBS>> err;
-      try {
-        err = std::make_unique<ObsVector<OBS>>(obspaces_[jj], group);
-      } catch (const std::exception &) {
+      // only a missing group falls back to ObsError: an error reading a group that is there
+      // (a variable missing, a read failure) stops the run (catching every exception here
+      // would have assimilated with the wrong errors after a warning)
+      if (!obspaces_[jj].has(group)) {
         Log::warning() << "H(x) read from disk: " << obspaces_[jj].obsname() << " has no "
                        << group << ", the obs errors are those of ObsError" << std::endl;
         continue;
       }
-      (*R_)[jj].update(*err);
+      const ObsVector<OBS> err(obspaces_[jj], group);
+      (*R_)[jj].update(err);
       Log::info() << "H(x) read from disk: " << obspaces_[jj].obsname() << " obs errors from "
                   << group << std::endl;
     }
