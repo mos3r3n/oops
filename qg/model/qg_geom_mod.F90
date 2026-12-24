@@ -159,6 +159,8 @@ enddo
 
 ! Compute eigendecomposition of ff
 norm=maxval(abs(self%f)) ! normalization for numerical stability
+! one layer: no vertical coupling, f = 0 (and f/0 would be NaN, which LAPACK rejects)
+if (.not.(norm > 0.0_kind_real)) norm = 1.0_kind_real
 fsave = self%f / norm
 allocate(work(1))
 call dgeev('V','V',self%nz,fsave,self%nz,self%f_d,wi,vl,self%nz,self%f_p,self%nz,work,-1,info)
