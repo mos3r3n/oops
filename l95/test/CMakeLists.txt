@@ -153,6 +153,7 @@ list( APPEND l95_test_input
   testinput/qceff_probit.yaml
   testinput/qceff_rhf.yaml
   testinput/sequential_enkf.yaml
+  testinput/sequential_enkf_sec.yaml
   testinput/simplifiedl95_DRGMRESR.yaml
   testinput/simplifiedl95_DRIPCG.yaml
   testinput/simplifiedl95_DRPCG.yaml
@@ -276,6 +277,7 @@ list( APPEND l95_testoutput
   testoutput/preemptive_letkf0.test
   testoutput/truth.test
   testoutput/sequential_enkf.test
+  testoutput/sequential_enkf_sec.test
   testoutput/qceff_rhf.test
   testoutput/qceff_probit.test
   testoutput/qceff_kde.test
@@ -310,6 +312,10 @@ endforeach(FILENAME)
 
 # Create Data directory for test input data
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/Data)
+# DART's sampling error correction table (subset), kept with the oops unit tests
+execute_process( COMMAND ${CMAKE_COMMAND} -E create_symlink
+       ${PROJECT_SOURCE_DIR}/src/test/testinput/sampling_error_correction_table.nc
+       ${CMAKE_CURRENT_BINARY_DIR}/Data/sampling_error_correction_table.nc )
 foreach(FILENAME ${l95_test_data})
     execute_process( COMMAND ${CMAKE_COMMAND} -E copy
            ${CMAKE_CURRENT_SOURCE_DIR}/testdata/${FILENAME}
@@ -1114,6 +1120,12 @@ ecbuild_add_test( TARGET oops_l95_getkf_offline_hofx_one_member
 ecbuild_add_test( TARGET test_l95_sequential_enkf
                   COMMAND l95_letkf.x
                   ARGS testinput/sequential_enkf.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+# EAKF with sampling error correction (Anderson 2012), DART's table (sizes 3-10, 20)
+ecbuild_add_test( TARGET test_l95_sequential_enkf_sec
+                  COMMAND l95_letkf.x
+                  ARGS testinput/sequential_enkf_sec.yaml
                   TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
 
 # QCEFF with normal priors is the EAKF: same reference as the sequential EnKF test

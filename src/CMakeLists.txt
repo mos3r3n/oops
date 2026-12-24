@@ -289,6 +289,8 @@ list(
   oops/generic/qceff/ProbitTransform.h
   oops/generic/qceff/QuantileConservingUpdate.h
   oops/generic/qceff/RankHistogram.h
+  oops/generic/qceff/SamplingErrorCorrection.cc
+  oops/generic/qceff/SamplingErrorCorrection.h
   oops/generic/soar.h
   oops/generic/soar.cc
   oops/generic/UnstructuredInterpolator.h
@@ -701,6 +703,7 @@ if(BUILD_TESTING)
     test/mpi/mpi.h
 
     test/generic/fft_multiple.h
+    test/generic/SamplingErrorCorrection.h
     test/generic/GlobalInterpolator.h
     test/generic/LocalInterpolator.h
     test/generic/PseudoModelState4D.h
@@ -747,6 +750,8 @@ if(BUILD_TESTING)
     test/testinput/parallelfieldsetio.yaml
     test/testinput/pushstringvector.yaml
     test/testinput/random.yaml
+    test/testinput/sampling_error_correction.yaml
+    test/testinput/sampling_error_correction_table.nc
     test/testinput/spectrallmp.yaml
     test/testinput/subens.yaml
     test/testinput/unstructured_global_interpolator.yaml
@@ -1031,6 +1036,11 @@ if(BUILD_TESTING)
   ecbuild_add_test( TARGET  oops_fft_multiple
                     SOURCES test/generic/fft_multiple.cc
                     ARGS    "test/testinput/fft_multiple.yaml"
+                    LIBS    oops )
+
+  ecbuild_add_test( TARGET  oops_generic_sampling_error_correction
+                    SOURCES test/generic/SamplingErrorCorrection.cc
+                    ARGS    "test/testinput/sampling_error_correction.yaml"
                     LIBS    oops )
 
   ecbuild_add_test( TARGET  oops_util_algorithms

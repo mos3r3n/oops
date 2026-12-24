@@ -114,7 +114,8 @@ inline const std::map<std::string, std::vector<std::string>> & knownKeys() {
     {"lpf.two-stage", {"obs spaces", "selection", "min fraction at minimum", "skewness",
                        "horizontal cutoff"}},
     {"sequential", {"observation order", "horizontal cutoff", "probit regression",
-                    "state transform", "state bounds"}},
+                    "state transform", "state bounds", "sampling error correction"}},
+    {"sequential.sampling error correction", {"table file"}},
     {"qceff", {"default", "obs spaces", "quadrature points"}},
   };
   return keys;

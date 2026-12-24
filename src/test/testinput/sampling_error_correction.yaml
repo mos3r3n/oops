@@ -1,0 +1,46 @@
+# Sampling error correction (Anderson 2012): lookup and corrected regression coefficient
+# (regression coefficient 2) against DART v11.27.1 get_correction_from_table, compiled from
+# DART assim_tools_mod.f90 and run on the same table (a subset of DART's
+# sampling_error_correction_table.nc, Apache License 2.0).
+table file: test/testinput/sampling_error_correction_table.nc
+regression coefficient: 2.0
+tolerance: 1.e-14
+test cases:
+- {ensemble size: 5, sample correlation: -1.2000, expected correlation: -1.0000000000000000E+00, alpha: 1.0000000000000000E+00, corrected: 1.6666666666666667E+00}
+- {ensemble size: 5, sample correlation: -1.0000, expected correlation: -1.0000000000000000E+00, alpha: 1.0000000000000000E+00, corrected: 2.0000000000000000E+00}
+- {ensemble size: 5, sample correlation: -0.9990, expected correlation: -9.8270662409100351E-01, alpha: 9.8839428239592841E-01, corrected: 1.9445477648131186E+00}
+- {ensemble size: 5, sample correlation: -0.9950, expected correlation: -9.1353312045501767E-01, alpha: 9.4197141197964240E-01, corrected: 1.7296926298797621E+00}
+- {ensemble size: 5, sample correlation: -0.9000, expected correlation: -6.2964179666883735E-01, alpha: 6.9220981310067065E-01, corrected: 9.6854273420556969E-01}
+- {ensemble size: 5, sample correlation: -0.5034, expected correlation: -2.7151140869369988E-01, alpha: 2.2499492228204868E-01, corrected: 2.4270436351898514E-01}
+- {ensemble size: 5, sample correlation: -0.1000, expected correlation: -5.1958190669987032E-02, alpha: 9.9937239734703975E-03, corrected: 1.0385116314335906E-02}
+- {ensemble size: 5, sample correlation: -0.0005, expected correlation: -7.1982210091582101E-05, alpha: 2.6359942074386572E-05, corrected: 0.0000000000000000E+00}
+- {ensemble size: 5, sample correlation: 0.0000, expected correlation: 0.0000000000000000E+00, alpha: 2.6521556312373445E-05, corrected: 0.0000000000000000E+00}
+- {ensemble size: 5, sample correlation: 0.0007, expected correlation: 4.8433258803917082E-04, alpha: 2.6747816245555067E-05, corrected: 0.0000000000000000E+00}
+- {ensemble size: 5, sample correlation: 0.0020, expected correlation: 1.0870069526808203E-03, alpha: 2.7168013264320938E-05, corrected: 2.9531819308841605E-05}
+- {ensemble size: 5, sample correlation: 0.1234, expected correlation: 6.1913078119442917E-02, alpha: 1.4223042289343393E-02, corrected: 1.4272160913391535E-02}
+- {ensemble size: 5, sample correlation: 0.5000, expected correlation: 2.7049529843013687E-01, alpha: 2.2358042413388085E-01, corrected: 2.4190981419692270E-01}
+- {ensemble size: 5, sample correlation: 0.7500, expected correlation: 4.5418838580875720E-01, alpha: 4.8003219172099476E-01, corrected: 5.8140012345066261E-01}
+- {ensemble size: 5, sample correlation: 0.9901, expected correlation: 8.7904927171666103E-01, alpha: 9.1679904234685872E-01, corrected: 1.6279396636411241E+00}
+- {ensemble size: 5, sample correlation: 0.9950, expected correlation: 9.1369689565107604E-01, alpha: 9.4238003493399269E-01, corrected: 1.7307531908396818E+00}
+- {ensemble size: 5, sample correlation: 0.9980, expected correlation: 9.6547875826043050E-01, alpha: 9.7695201397359710E-01, corrected: 1.8902333012650405E+00}
+- {ensemble size: 5, sample correlation: 1.0000, expected correlation: 1.0000000000000000E+00, alpha: 1.0000000000000000E+00, corrected: 2.0000000000000000E+00}
+- {ensemble size: 5, sample correlation: 1.3000, expected correlation: 1.0000000000000000E+00, alpha: 1.0000000000000000E+00, corrected: 1.5384615384615383E+00}
+- {ensemble size: 20, sample correlation: -1.2000, expected correlation: -1.0000000000000000E+00, alpha: 1.0000000000000000E+00, corrected: 1.6666666666666667E+00}
+- {ensemble size: 20, sample correlation: -1.0000, expected correlation: -1.0000000000000000E+00, alpha: 1.0000000000000000E+00, corrected: 2.0000000000000000E+00}
+- {ensemble size: 20, sample correlation: -0.9990, expected correlation: -9.9851198865682655E-01, alpha: 9.9984501069510645E-01, corrected: 1.9987131731286822E+00}
+- {ensemble size: 20, sample correlation: -0.9950, expected correlation: -9.9255994328413299E-01, alpha: 9.9922505347553237E-01, corrected: 1.9935492711673553E+00}
+- {ensemble size: 20, sample correlation: -0.9000, expected correlation: -8.6216250032340402E-01, alpha: 9.8187386485357342E-01, corrected: 1.8811885029430244E+00}
+- {ensemble size: 20, sample correlation: -0.5034, expected correlation: -4.3856678639497720E-01, alpha: 8.1878209857631956E-01, corrected: 1.4266612384996105E+00}
+- {ensemble size: 20, sample correlation: -0.1000, expected correlation: -8.4342075090963975E-02, alpha: 1.2370515555811692E-01, corrected: 2.0867099038444153E-01}
+- {ensemble size: 20, sample correlation: -0.0005, expected correlation: -5.0000000000000001E-04, alpha: 4.1328134190874615E-04, corrected: 0.0000000000000000E+00}
+- {ensemble size: 20, sample correlation: 0.0000, expected correlation: 0.0000000000000000E+00, alpha: 4.1290482025982080E-04, corrected: 0.0000000000000000E+00}
+- {ensemble size: 20, sample correlation: 0.0007, expected correlation: 5.2960622250095447E-04, alpha: 4.1237768995132531E-04, corrected: 0.0000000000000000E+00}
+- {ensemble size: 20, sample correlation: 0.0020, expected correlation: 1.6953591433118489E-03, alpha: 4.1139873366411941E-04, corrected: 6.9746860466438098E-04}
+- {ensemble size: 20, sample correlation: 0.1234, expected correlation: 1.0382520690718895E-01, alpha: 1.7653556164221260E-01, corrected: 2.9706387704991138E-01}
+- {ensemble size: 20, sample correlation: 0.5000, expected correlation: 4.3511266439905394E-01, alpha: 8.1623242955867148E-01, corrected: 1.4206122687767466E+00}
+- {ensemble size: 20, sample correlation: 0.7500, expected correlation: 6.8574050699203348E-01, alpha: 9.4253135279171008E-01, corrected: 1.7235518072513984E+00}
+- {ensemble size: 20, sample correlation: 0.9901, expected correlation: 9.8534831836270620E-01, alpha: 9.9845449447950574E-01, corrected: 1.9873254360106394E+00}
+- {ensemble size: 20, sample correlation: 0.9950, expected correlation: 9.9256416043788620E-01, alpha: 9.9922563116532681E-01, corrected: 1.9935588938404614E+00}
+- {ensemble size: 20, sample correlation: 0.9980, expected correlation: 9.9702566417515448E-01, alpha: 9.9969025246613075E-01, corrected: 1.9974285329348134E+00}
+- {ensemble size: 20, sample correlation: 1.0000, expected correlation: 1.0000000000000000E+00, alpha: 1.0000000000000000E+00, corrected: 2.0000000000000000E+00}
+- {ensemble size: 20, sample correlation: 1.3000, expected correlation: 1.0000000000000000E+00, alpha: 1.0000000000000000E+00, corrected: 1.5384615384615383E+00}

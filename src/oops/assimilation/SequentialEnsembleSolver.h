@@ -33,6 +33,7 @@
 #include "oops/assimilation/ETKFLinearAlgebra.h"
 #include "oops/assimilation/LocalEnsembleSolver.h"
 #include "oops/generic/qceff/QuantileConservingUpdate.h"
+#include "oops/generic/qceff/SamplingErrorCorrection.h"
 
 #include "oops/util/abor1_cpp.h"
 #include "oops/util/Logger.h"
@@ -87,7 +88,14 @@ bool patchObs(const T &, std::vector<bool> &, std::false_type) {return false;}
 ///     - variables: [qrain, qsnow, qgraupel]
 ///       lower bound: 0.0
 ///       bound tolerance: 0.0           # default 0 (exact equality, as DART)
+///     sampling error correction:       # optional (Anderson 2012, DART)
+///       table file: Data/sampling_error_correction_table.nc   # DART's table, with an
+///                                      # entry for the ensemble size
 /// \endcode
+///
+/// Sampling error correction multiplies each regression coefficient (observation onto state,
+/// and onto the observations not assimilated yet, as DART) by (E[rho | r] / r) alpha, r the
+/// sample correlation of the two prior ensembles, from DART's table (SamplingErrorCorrection).
 ///
 /// With probit regression, every observation prior ensemble and every state value (each
 /// grid point, level and variable) is mapped to z = Phi^-1(F(x)), F the bounded normal
@@ -193,6 +201,8 @@ class SequentialEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   bool stateKde_;   ///< probit transform of the state: KDE (true) or rank histogram
   double cutoff_;   ///< horizontal cutoff [m] for the spatial pruning (<= 0: none)
   std::vector<StateBound> stateBounds_;
+  /// sampling error correction of the regression coefficients (null: none)
+  std::unique_ptr<qceff::SamplingErrorCorrection> sec_;
 };
 
 // -----------------------------------------------------------------------------
@@ -239,6 +249,12 @@ SequentialEnsembleSolver<MODEL, OBS>::SequentialEnsembleSolver(ObsSpaces_ & obsp
   }
   if (!stateBounds_.empty() && !probit_) {
     throw eckit::BadValue("sequential: 'state bounds' are used by 'probit regression: true'");
+  }
+  if (seq.has("sampling error correction")) {
+    const std::string table = seq.getString("sampling error correction.table file");
+    sec_ = std::make_unique<qceff::SamplingErrorCorrection>(table, nens);
+    Log::info() << "Sequential ensemble DA: sampling error correction (Anderson 2012) for "
+                << "ensemble size " << nens << " from " << table << std::endl;
   }
   Log::info() << "Sequential ensemble DA: observation order " << order
               << (probit_ ? (stateKde_ ? ", regression in probit space (state: KDE transforms)"
@@ -650,7 +666,16 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     for (size_t itime = 0; itime < ntimes; ++itime) {
       Eigen::MatrixXd & Xa = Xc[ig][itime];
       // regression between observation and state ensembles
-      const Eigen::VectorXd beta = (Xa * ybDev.template cast<double>()) / ybDev2;
+      Eigen::VectorXd beta = (Xa * ybDev.template cast<double>()) / ybDev2;
+      if (sec_) {
+        // sample correlations (Xa: perturbations, or full values with probit regression)
+        for (Eigen::Index iv = 0; iv < Xa.rows(); ++iv) {
+          const double xvar = (Xa.row(iv).array() - Xa.row(iv).mean()).matrix().squaredNorm();
+          double r = (xvar > 0.0) ? beta(iv) * std::sqrt(ybDev2 / xvar) : 0.0;
+          r = std::max(-1.0, std::min(1.0, r));
+          beta(iv) = sec_->correct(beta(iv), r);
+        }
+      }
       Xa.noalias() += localization * beta * dy.transpose().template cast<double>();
     }
     ++nupdated;
@@ -762,6 +787,12 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
 
           // calculate regression between the two observation ensembles
           double beta = yb_k_dev.dot(yb_j) / yb_k_dev2;
+          if (sec_) {
+            const double jvar = (yb_j.array() - yb_j.mean()).matrix().squaredNorm();
+            double r = (jvar > 0.0) ? beta * std::sqrt(yb_k_dev2 / jvar) : 0.0;
+            r = std::max(-1.0, std::min(1.0, r));
+            beta = sec_->correct(beta, r);
+          }
 
           delta_y_j = localization * beta * delta_y_k;
           if (!probit_) {

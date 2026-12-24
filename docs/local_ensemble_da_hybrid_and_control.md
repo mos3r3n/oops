@@ -576,6 +576,25 @@ Tests whose yaml has inflation change: L95 sequential_enkf (rtps 0.5, rtpp 0.5, 
 the qceff tests built from it, QG sequential_enkf (rtpp 0.5, mult 1.1): references must be
 regenerated. The MPAS-JEDI sequential ctests have no inflation (unchanged).
 
+### Sequential solvers: sampling error correction (2026-12-24)
+
+Anderson (2012), as DART `assim_tools_mod` (`sampling_error_correction = .true.`):
+```yaml
+local ensemble DA:
+  sequential:
+    sampling error correction:
+      table file: Data/sampling_error_correction_table.nc
+```
+Every regression coefficient b (observation onto the state, and onto the observations not yet
+assimilated) becomes b (E[rho | r] / r) alpha, with r the sample correlation of the two prior
+ensembles and (E[rho | r], alpha) interpolated in DART's table for the ensemble size (0 for
+|r| <= 0.001); with probit regression r is that of the probit values. The table is DART's
+`assimilation_code/programs/gen_sampling_err_table/work/sampling_error_correction_table.nc`
+(sizes 3-200; DART's `gen_sampling_err_table` adds others): `qceff::SamplingErrorCorrection`.
+oops keeps a subset (sizes 3-10, 20) for its tests in `src/test/testinput`. Checked against
+DART's own get_correction_from_table (compiled from DART v11.27.1, same table) to 1e-14 in
+`oops_generic_sampling_error_correction`; L95 test `sequential_enkf_sec`.
+
 Memory (2026-12-16): a probit transform keeps only the transform in use (rank histogram or KDE),
 nothing for values without prior spread, and the rank histogram frees its member-order
 quantiles after the prior probits (it keeps the sorted members and their quantiles: 2n doubles
