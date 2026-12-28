@@ -461,6 +461,8 @@ list(
   oops/util/Random.h
   oops/util/random.intfb.h
   oops/util/RandomField.h
+  oops/util/RandomSeed.cc
+  oops/util/RandomSeed.h
   oops/util/Range.h
   oops/util/redistribution/CommGatherScatterRedistribution.cc
   oops/util/redistribution/CommGatherScatterRedistribution.h
@@ -660,6 +662,7 @@ if(BUILD_TESTING)
 
     test/assimilation/EFSOReduction.h
     test/assimilation/PreemptiveFlow.h
+    test/util/RandomSeed.h
     test/assimilation/ETKF.h
     test/assimilation/FullGMRES.h
     test/assimilation/rotmat.h
@@ -1205,6 +1208,17 @@ if(BUILD_TESTING)
   ecbuild_add_test( TARGET  oops_assimilation_efso_reduction
                     MPI     4
                     SOURCES test/assimilation/EFSOReduction.cc
+                    ARGS    "test/testinput/empty.yaml"
+                    LIBS    oops )
+
+  ecbuild_add_test( TARGET  oops_util_random_seed_1pe
+                    SOURCES test/util/RandomSeed.cc
+                    ARGS    "test/testinput/empty.yaml"
+                    LIBS    oops )
+
+  ecbuild_add_test( TARGET  oops_util_random_seed
+                    MPI     4
+                    SOURCES test/util/RandomSeed.cc
                     ARGS    "test/testinput/empty.yaml"
                     LIBS    oops )
 

@@ -13,8 +13,11 @@
 // Included at the end of oops/assimilation/AugmentedLocalEnsembleSolver.h.
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -73,9 +76,16 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::setupHybrid(
                   << std::endl;
     }
     hybWeight_ = std::min(1.0, hybConf_.getDouble("weight", 0.5));
-    if (hybConf_.has("static members") == hybConf_.has("static perturbations")) {
+    if (static_cast<int>(hybConf_.has("static members")) +
+        static_cast<int>(hybConf_.has("static perturbations")) +
+        static_cast<int>(hybConf_.has("static covariance")) != 1) {
       throw eckit::BadValue("local ensemble DA.hybrid needs exactly one of `static members` "
-                            "(full states) or `static perturbations` (perturbation files)", Here());
+                            "(full states), `static perturbations` (perturbation files) or "
+                            "`static covariance` (samples drawn from a covariance model)", Here());
+    }
+    if (hybConf_.has("static covariance") && !hybConf_.has("static sample size")) {
+      throw eckit::BadValue("local ensemble DA.hybrid.static covariance needs `static sample "
+                            "size`", Here());
     }
     const std::string pupd = hybConf_.getString("perturbation update", "ensemble");
     if (pupd != "ensemble" && pupd != "hybrid") {
@@ -124,9 +134,10 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::readStaticPerturbations() {
   // get a zero static perturbation (e.g. hydrometeors)
   staticVars_ = incrementSubset(hybConf_, "static perturbation variables",
                                 "local ensemble DA.hybrid.static perturbation variables");
-  std::unique_ptr<IncrementSet_> pin = readAnomalies(hybConf_, "static members",
-                                                     "static perturbations", staticVars_,
-                                                     "local ensemble DA.hybrid");
+  std::unique_ptr<IncrementSet_> pin = hybConf_.has("static covariance") ?
+      drawStaticSamples() :
+      readAnomalies(hybConf_, "static members", "static perturbations", staticVars_,
+                    "local ensemble DA.hybrid");
   nstatic_ = pin->ens_size();
   staticSubset_ = !(staticVars_ == this->incvars_);
   if (!staticSubset_ || !modulateStatic_) {
@@ -148,6 +159,85 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::readStaticPerturbations() {
   nstaticCols_ = modulateStatic_ ? neigStatic_ * nstatic_ : nstatic_;
   Log::info() << "Hybrid: " << nstatic_ << " static members, "
               << nstaticCols_ << " static columns" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+std::unique_ptr<IncrementSet<MODEL>>
+AugmentedLocalEnsembleSolver<MODEL, OBS>::drawStaticSamples() const {
+  util::Timer timer(classname(), "drawStaticSamples");
+  const int ns = hybConf_.getInt("static sample size");
+  if (ns < 2) {
+    throw eckit::BadValue("local ensemble DA.hybrid.static sample size must be at least 2",
+                          Here());
+  }
+  const std::vector<util::DateTime> times = this->xbmean_.times();
+  // seed: "static sample seed", or the analysis time (fresh samples every cycle, the same in
+  // every run of the cycle with the same number of tasks, e.g. observer and solver)
+  std::uint64_t seed;
+  if (hybConf_.has("static sample seed")) {
+    seed = static_cast<std::uint64_t>(hybConf_.getInt("static sample seed"));
+  } else {
+    const util::Duration since = times[0] - util::DateTime("1970-01-01T00:00:00Z");
+    seed = static_cast<std::uint64_t>(since.toSeconds());
+  }
+  // B_s on the ensemble geometry and the static perturbation variables, about the background
+  std::vector<std::shared_ptr<State_>> xs;
+  for (size_t jt = 0; jt < this->xbmean_.local_time_size(); ++jt) {
+    xs.push_back(std::make_shared<State_>(this->xbmean_[jt]));
+  }
+  const State4D<MODEL> xb(times, this->xbmean_.commTime(), {0}, oops::mpi::myself(), xs);
+  const eckit::LocalConfiguration covConf = hybConf_.getSubConfiguration("static covariance");
+  std::unique_ptr<ModelSpaceCovarianceBase<MODEL>> B(CovarianceFactory<MODEL>::create(
+      this->geometry_, staticVars_, covConf, xb, xb));
+  std::vector<int> members(ns);
+  std::iota(members.begin(), members.end(), 0);
+  auto samples = std::make_unique<IncrementSet_>(this->geometry_, staticVars_, times,
+                                                 this->xbmean_.commTime(), members);
+  {
+    util::ScopedRandomSeed scoped(seed);
+    for (int js = 0; js < ns; ++js) {
+      Increment4D_ dx(this->geometry_, staticVars_, times);
+      B->randomize(dx);
+      for (size_t jt = 0; jt < samples->local_time_size(); ++jt) (*samples)(jt, js) = dx[jt];
+    }
+  }
+  if (hybConf_.getBool("remove perturbation mean", true)) {
+    const IncrementSet_ smean = samples->ens_mean();
+    for (int js = 0; js < ns; ++js) {
+      for (size_t jt = 0; jt < samples->local_time_size(); ++jt) {
+        (*samples)(jt, js) -= smean(jt, 0);
+      }
+    }
+  }
+  // spread of the samples (sqrt of the mean variance over the grid), for the log and tests
+  double var = 0.0;
+  for (int js = 0; js < ns; ++js) {
+    for (size_t jt = 0; jt < samples->local_time_size(); ++jt) {
+      var += (*samples)(jt, js).dot_product_with((*samples)(jt, js));
+    }
+  }
+  Increment_ unit((*samples)(0, 0));
+  unit.ones();
+  const double npts = unit.dot_product_with(unit);
+  const double spread = std::sqrt(var / ((ns - 1.0) * npts * samples->local_time_size()));
+  Log::info() << "Hybrid: " << ns << " static samples drawn from `static covariance` ("
+              << B->covarianceModel() << "), seed " << seed << ", spread " << spread
+              << std::endl;
+  Log::test() << "Hybrid: " << ns << " static samples, seed " << seed << ", spread "
+              << spread << std::endl;
+  // optional: write them, e.g. to check them or to read them back as `static perturbations`
+  if (hybConf_.has("static samples output")) {
+    for (int js = 0; js < ns; ++js) {
+      for (size_t jt = 0; jt < samples->local_time_size(); ++jt) {
+        eckit::LocalConfiguration out(hybConf_, "static samples output");
+        util::setMember(out, js + 1);
+        (*samples)(jt, js).write(out);
+      }
+    }
+  }
+  return samples;
 }
 
 // -----------------------------------------------------------------------------
@@ -259,6 +349,11 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::readStaticHofX(size_t iteration,
                                                     const Observations_ & yref) {
   util::Timer timer(classname(), "readStaticHofX");
   readStaticPerturbations();
+  if (hybConf_.has("static covariance")) {
+    Log::warning() << "Hybrid: static H(x) read from disk with samples drawn from `static "
+                   << "covariance`: they must come from the same draws (same analysis time, "
+                   << "static sample seed and number of tasks)" << std::endl;
+  }
   HXs_ = std::make_unique<DeparturesEnsemble_>(this->obspaces_, nstaticCols_);
   Observations_ ytmp(yref);
   const size_t ncol = modulateStatic_ ? neigStatic_ : 1;

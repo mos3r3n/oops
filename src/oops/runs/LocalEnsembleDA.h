@@ -27,6 +27,7 @@
 #include "oops/base/Departures.h"
 #include "oops/base/Geometry.h"
 #include "oops/base/Increment.h"
+#include "oops/base/instantiateCovarFactory.h"
 #include "oops/base/Observations.h"
 #include "oops/base/ObsSpaces.h"
 #include "oops/base/StateSet.h"
@@ -65,6 +66,7 @@ template <typename MODEL, typename OBS> class LocalEnsembleDA : public Applicati
 
   explicit LocalEnsembleDA(const eckit::mpi::Comm & comm = oops::mpi::world()) : Application(comm) {
     instantiateLocalEnsembleSolverFactory<MODEL, OBS>();
+    instantiateCovarFactory<MODEL>();   // hybrid: "static covariance"
   }
 
 // -----------------------------------------------------------------------------

@@ -107,6 +107,8 @@ list( APPEND l95_test_input
   testinput/increment.yaml
   testinput/letkf_gsi.yaml
   testinput/letkf.yaml
+  testinput/letkf_hybrid_bsample.yaml
+  testinput/letkf_hybrid_bsample_read.yaml
   testinput/letkf_adaptive_inflation.yaml
   testinput/letkf_enkfbc.yaml
   testinput/lpf.yaml
@@ -261,6 +263,8 @@ list( APPEND l95_testoutput
   testoutput/hofx3d.test
   testoutput/hofx3d_for_getkf.test
   testoutput/letkf.test
+  testoutput/letkf_hybrid_bsample.test
+  testoutput/letkf_hybrid_bsample_read.test
   testoutput/letkf_adaptive_inflation.test
   testoutput/letkf_linearobserver_crossvalid.test
   testoutput/letkf_perturbed_linearobserver.test
@@ -903,6 +907,17 @@ ecbuild_add_test( TARGET oops_l95_letkf
                   ARGS testinput/letkf.yaml
                   OMP 2
                   TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+# hybrid LETKF with static samples drawn online from the L95 B; the same with them read back
+ecbuild_add_test( TARGET oops_l95_letkf_hybrid_bsample
+                  COMMAND l95_letkf.x
+                  ARGS testinput/letkf_hybrid_bsample.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+ecbuild_add_test( TARGET oops_l95_letkf_hybrid_bsample_read
+                  COMMAND l95_letkf.x
+                  ARGS testinput/letkf_hybrid_bsample_read.yaml
+                  TEST_DEPENDS oops_l95_letkf_hybrid_bsample )
 
 # EFSO: impacts of the LETKF's and GETKF's observations on the 3-h forecast error
 ecbuild_add_test( TARGET oops_l95_efso_truth

@@ -20,6 +20,7 @@
 #include "oops/util/formats.h"
 #include "oops/util/Logger.h"
 #include "oops/util/Printable.h"
+#include "oops/util/RandomSeed.h"
 
 namespace util {
 
@@ -197,10 +198,22 @@ class NormalDistribution : public Random<datatype> {
     if (!std::is_floating_point<datatype>::value) {
       throw eckit::BadCast("NormalDistribution only implemented for floating point data types");
     }
-    static boost::random::mt19937 generator(seed);
-    if (reset) generator.seed(seed);
+    // the generator shared by all libraries (oops/util/RandomSeed.h), seeded on first use
+    random_detail::GeneratorSlot * slot;
+    if constexpr (std::is_same<datatype, double>::value) {
+      slot = &random_detail::normalDistributionDouble();
+    } else if constexpr (std::is_same<datatype, float>::value) {
+      slot = &random_detail::normalDistributionFloat();
+    } else {
+      static random_detail::GeneratorSlot local;
+      slot = &local;
+    }
+    if (!slot->seeded || reset) {
+      slot->generator.seed(seed);
+      slot->seeded = true;
+    }
     boost::random::normal_distribution<datatype> distribution(mean_, sdev_);
-    for (size_t jj=0; jj < this->N_; ++jj) this->data_.push_back(distribution(generator));
+    for (size_t jj=0; jj < this->N_; ++jj) this->data_.push_back(distribution(slot->generator));
   }
 
   virtual ~NormalDistribution() {}

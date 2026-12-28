@@ -41,19 +41,23 @@
 #include "oops/base/Geometry.h"
 #include "oops/base/IncrementSet.h"
 #include "oops/base/LocalIncrement.h"
+#include "oops/base/ModelSpaceCovarianceBase.h"
 #include "oops/base/ObsEnsemble.h"
 #include "oops/base/ObsErrors.h"
 #include "oops/base/Observations.h"
 #include "oops/base/ObsLocalizations.h"
 #include "oops/base/ObsSpaces.h"
+#include "oops/base/State4D.h"
 #include "oops/base/StateSet.h"
 #include "oops/generic/VerticalLocEV.h"
 #include "oops/interface/GeometryIterator.h"
 #include "oops/interface/ObsDataVector.h"
 #include "oops/util/ConfigFunctions.h"
+#include "oops/util/ConfigHelpers.h"
 #include "oops/util/Logger.h"
 #include "oops/util/missingValues.h"
 #include "oops/util/printRunStats.h"
+#include "oops/util/RandomSeed.h"
 #include "oops/util/Timer.h"
 
 namespace oops {
@@ -437,8 +441,12 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   /// \p src (fields \p vars) on all increment variables, zero for the others
   std::unique_ptr<IncrementSet_> onIncrementVariables(const IncrementSet_ & src,
                                                       const Variables & vars) const;
-  /// Hybrid: read the static members and form their anomalies X_s (ensemble geometry)
+  /// Hybrid: read the static members and form their anomalies X_s (ensemble geometry), or
+  /// draw them from the static covariance ("static covariance")
   void readStaticPerturbations();
+  /// Hybrid: "static sample size" samples of N(0, B_s) of "static covariance" (any oops/SABER
+  /// covariance model with randomize), about the background, with the seed of the cycle
+  std::unique_ptr<IncrementSet_> drawStaticSamples() const;
   /// Hybrid: observe the static anomalies with \p observe(dx, out) (nonlinear or linear H),
   /// or read them from disk; fills HXs_ and updates the assimilated mask
   template <typename OBSERVE>

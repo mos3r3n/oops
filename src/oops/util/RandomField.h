@@ -22,6 +22,7 @@
 #include "oops/util/formats.h"
 #include "oops/util/Logger.h"
 #include "oops/util/Printable.h"
+#include "oops/util/RandomSeed.h"
 
 namespace util {
 
@@ -82,19 +83,20 @@ class NormalDistributionField : public RandomField {
  public:
   NormalDistributionField(size_t N, double mean, double sdev):
     RandomField(N), mean_(mean), sdev_(sdev) {
-    static boost::random::mt19937 generator(oops::mpi::world().rank()+1);
+    random_detail::GeneratorSlot & slot = random_detail::normalDistributionField();
+    if (!slot.seeded) {
+      slot.generator.seed(oops::mpi::world().rank()+1);
+      slot.seeded = true;
+    }
     boost::random::normal_distribution<double> distribution(mean_, sdev_);
-    for (size_t jj=0; jj < this->N_; ++jj) this->data_.push_back(distribution(generator));
+    for (size_t jj=0; jj < this->N_; ++jj) this->data_.push_back(distribution(slot.generator));
   }
   NormalDistributionField(size_t N, double mean, double sdev, unsigned int seed):
     RandomField(N), mean_(mean), sdev_(sdev) {
-    static boost::random::mt19937 generator(oops::mpi::world().rank()+1);
-    std::stringstream ss;
-    ss << generator;
-    generator.seed(seed);
+    // a stream of its own: the shared generator is left as it was
+    boost::random::mt19937 generator(seed);
     boost::random::normal_distribution<double> distribution(mean_, sdev_);
     for (size_t jj=0; jj < this->N_; ++jj) this->data_.push_back(distribution(generator));
-    ss >> generator;
   }
 
   virtual ~NormalDistributionField() {}

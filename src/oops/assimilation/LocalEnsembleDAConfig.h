@@ -105,6 +105,8 @@ inline const std::map<std::string, std::vector<std::string>> & knownKeys() {
     {"local observation selection", {"criterion", "max nobs", "max nobs per obs space"}},
     {"cross validation", {"number of subensembles"}},
     {"hybrid", {"static members", "static perturbations", "static perturbation variables",
+                "static covariance", "static sample size", "static sample seed",
+                "static samples output", "remove perturbation mean",
                 "weight", "keep static part at weight 1",
                 "adaptive weight", "weight sd", "weight file", "minimum weight", "scaling",
                 "scaling obs spaces", "weight obs spaces", "estimation obs spaces",
@@ -294,7 +296,10 @@ inline std::string summary(const eckit::Configuration & config) {
   os << "  hybrid B      : ";
   if (led.has("hybrid")) {
     const eckit::LocalConfiguration h(led, "hybrid");
-    os << (h.has("static members") ? "static members" : "static perturbations")
+    os << (h.has("static members") ? std::string("static members") :
+           h.has("static perturbations") ? std::string("static perturbations") :
+           "static covariance (" + std::to_string(h.getInt("static sample size", 0)) +
+           " samples drawn)")
        << ", weight " << h.getDouble("weight", 0.5)
        << (h.getBool("adaptive weight", false) ? " (adaptive)" : " (fixed)")
        << ", scaling " << (h.getDouble("scaling", 1.0) < 0.0 ? std::string("estimated") :

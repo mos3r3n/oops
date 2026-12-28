@@ -55,6 +55,8 @@ local ensemble DA:
     #     template: {date: ..., filename: ..., stream name: ensemble,
     #                transform model to analysis: false}
     # remove perturbation mean: true
+    # static covariance: {...}     # OR samples of N(0, B_s) drawn online (section 2.1)
+    # static sample size: 30
     # static perturbation variables: [...]   # subset of increment variables in the files;
     #                                        # the others get zero static perturbation
       members from template:
@@ -124,6 +126,53 @@ local ensemble DA:
   sqrt(m) X_b updated with the reduced gain of P_hyb (as in Lei, Wang and Tan 2021). With
   `ensemble` the members follow the upstream GETKF, which uses m in the gain but does not
   inflate the members themselves.
+
+### 2.1 Static members drawn online from a static B (2026-12-28)
+
+Instead of reading `static members` or `static perturbations`, the static anomalies can be
+drawn at run time from any covariance model with `randomize` (the `background error` block of
+a variational run: SABER BUMP NICAS with StdDev / vertical balance, or a model's own B):
+
+```yaml
+  hybrid:
+    weight: 0.5
+    static covariance:                 # as `background error` of 3DVar
+      covariance model: SABER
+      saber central block: {saber block name: BUMP_NICAS, read: {...}}
+      saber outer blocks: [{saber block name: StdDev, read: {...}}]
+    static sample size: 30             # N_s
+    # static sample seed: 12345        # default: the analysis time (seconds since 1970)
+    # static samples output: {...}     # write them (Increment write config, %{member}%)
+    # remove perturbation mean: true
+```
+
+* B_s is built on the ensemble geometry for the `static perturbation variables`, about the
+  background mean, draws `static sample size` samples B_s^1/2 eta, and is freed. Everything
+  else (modulation, static obs localization, f_s / alpha, perturbation update, zero static
+  perturbations of the other increment variables) is unchanged.
+* IO: the B files (NICAS, standard deviations, ...) are read once instead of N_s state files.
+  Cost: N_s randomizations, about N_s / 2 applications of B.
+* Seed: by default the analysis time, so every cycle gets fresh samples (sampling noise
+  averages out over cycles) and every run of the same cycle (e.g. an observer and a solver
+  run) the same ones, with the same number of MPI tasks. `util::ScopedRandomSeed`
+  (`oops/util/RandomSeed.h`) seeds the shared generators of `util::NormalDistribution` and
+  `util::NormalDistributionField` (SABER's randomization, L95) for the drawing only, one stream
+  per task, and restores them afterwards, so no other random numbers of the run change. The
+  generators are defined once in liboops so that SABER and the models share them on every
+  platform. A model's own generator (e.g. Fortran `random_number`) is not covered: such a
+  model's samples do not change from cycle to cycle.
+* The samples depend on the number of MPI tasks (each task draws its part of the control
+  vector). BUMP NICAS files also depend on it: the EnKF must run on the number of tasks the
+  NICAS files were computed for.
+* Static H(x) read from disk (`hofxs...`, solver run after an observer run) must come from the
+  same draws: same analysis time, seed and number of tasks (warned).
+* Mean removed and scaled with N_s - 1 as for the files: unbiased for B_s.
+* Checks: L95 `oops_l95_letkf_hybrid_bsample` (20 samples drawn) and `..._read` (the same
+  samples written and read back as `static perturbations`: the same analysis to the round-off of
+  the files); 2000 L95 samples give the B standard deviation 0.598 (0.6) and lag correlations
+  0.605, 0.132, 0.007 (B: 0.607, 0.135, 0.011); `oops_util_random_seed(_1pe)`: restoring the
+  generators, reproducible and distinct streams, one per task. MPAS-JEDI:
+  `lgetkf_hybrid_bsample` (BUMP B of `parameters_bumpcov`, 1 task).
 
 ## Scale-dependent localization (scale bands, sum form)
 

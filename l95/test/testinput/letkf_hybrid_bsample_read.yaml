@@ -1,0 +1,98 @@
+# letkf_hybrid_bsample.yaml with its static samples read back from the files it wrote: the same
+# analysis (the reference is that of letkf_hybrid_bsample without its line on the samples).
+time window:
+  begin: 2010-01-01T21:00:00Z
+  length: PT6H
+
+geometry:
+  resol: 40
+
+# use 3D for middle of the window
+background:
+  members from template:
+    template:
+      date: &date 2010-01-02T00:00:00Z
+      filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+    pattern: %mem%
+    nmembers: 5
+
+observations:
+  observers:
+  - obs error:
+      covariance model: diagonal
+    obs localizations:
+      - lengthscale: .1
+    obs space:
+      obsdatain:
+        obsfile: Data/truth3d.2010-01-02T00:00:00Z.obt
+      obsdataout:
+        obsfile: Data/letkf_hybrid_bsample_read.2010-01-02T00:00:00Z.obt
+    obs operator: {}
+
+driver:
+  save prior mean: true
+  save posterior mean: true
+  save posterior mean increment: true
+  save posterior ensemble increments: true
+  save prior variance: true
+  save posterior variance: true
+  update obs config with geometry info: false
+
+local ensemble DA:
+  solver: Deterministic LETKF
+  inflation:
+    rtps: 0.5
+    rtpp: 0.5
+    mult: 1.1
+  hybrid:
+    weight: 0.5
+    # the samples written by letkf_hybrid_bsample_read.yaml, read as perturbation files
+    static perturbations:
+      members from template:
+        template:
+          date: 2010-01-02T00:00:00Z
+          filename: Data/letkf_hybrid_bsample.static.%mem%.an.2010-01-02T00:00:00Z.PT0S.l95
+        pattern: '%mem%'
+        nmembers: 20
+        zero padding: 3
+
+output:
+  datadir: Data
+  date: *date
+  exp: letkf_hybrid_bsample_read.%{member}%
+  type: an
+
+output increment:
+  datadir: Data
+  date: *date
+  exp: letkf_hybrid_bsample_read.increment.%{member}%
+  type: an
+
+output ensemble increments:
+  datadir: Data
+  date: *date
+  exp: letkf_hybrid_bsample_read.increment.%{member}%
+  type: an
+
+output mean prior:
+  datadir: Data
+  date: *date
+  exp: letkf_hybrid_bsample_read.xbmean.%{member}%
+  type: an
+
+output variance prior:
+  datadir: Data
+  date: *date
+  exp: letkf_hybrid_bsample_read.xbvar.%{member}%
+  type: an
+
+output variance posterior:
+  datadir: Data
+  date: *date
+  exp: letkf_hybrid_bsample_read.xavar.%{member}%
+  type: an
+
+test:
+  reference filename: testoutput/letkf_hybrid_bsample_read.test
+  test output filename: testoutput/letkf_hybrid_bsample_read.out
+  float relative tolerance: 5.0e-5
