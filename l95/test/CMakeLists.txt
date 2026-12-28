@@ -159,6 +159,7 @@ list( APPEND l95_test_input
   testinput/qceff_rhf.yaml
   testinput/sequential_enkf.yaml
   testinput/sequential_enkf_hybrid.yaml
+  testinput/sequential_enkf_hybrid_adaptive.yaml
   testinput/sequential_enkf_hybrid_w1.yaml
   testinput/eakf_hybrid_oneobs.yaml
   testinput/letkf_hybrid_oneobs.yaml
@@ -293,6 +294,7 @@ list( APPEND l95_testoutput
   testoutput/truth.test
   testoutput/sequential_enkf.test
   testoutput/sequential_enkf_hybrid.test
+  testoutput/sequential_enkf_hybrid_adaptive.test
   testoutput/sequential_enkf_hybrid_w1.test
   testoutput/eakf_hybrid_oneobs.test
   testoutput/letkf_hybrid_oneobs.test
@@ -1171,6 +1173,11 @@ ecbuild_add_test( TARGET test_l95_sequential_enkf
 ecbuild_add_test( TARGET oops_l95_sequential_enkf_hybrid
                   COMMAND l95_letkf.x
                   ARGS testinput/sequential_enkf_hybrid.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+ecbuild_add_test( TARGET oops_l95_sequential_enkf_hybrid_adaptive
+                  COMMAND l95_letkf.x
+                  ARGS testinput/sequential_enkf_hybrid_adaptive.yaml
                   TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
 
 # hybrid EAKF at weight 1 (hybrid code path kept): the plain EAKF

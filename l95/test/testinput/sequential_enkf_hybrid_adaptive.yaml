@@ -1,0 +1,62 @@
+# sequential_enkf_hybrid.yaml with the adaptive weight alpha (prior 0.5, sd 0.1) and the static
+# scaling f_s estimated from the innovations.
+time window:
+  begin: 2010-01-01T21:00:00Z
+  length: PT6H
+
+geometry:
+  resol: 40
+
+# use 3D for middle of the window
+background:
+  members from template:
+    template:
+      date: &date 2010-01-02T00:00:00Z
+      filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+    pattern: %mem%
+    nmembers: 5
+
+observations:
+  observers:
+  - obs error:
+      covariance model: diagonal
+    obs localizations:
+      - lengthscale: 0.1
+      # NOTE: increase lengthscale if we want this similar to LETKF
+    obs space:
+      obsdatain:
+        obsfile: Data/truth3d.2010-01-02T00:00:00Z.obt
+      obsdataout:
+        obsfile: Data/enkf_hybrid_adaptive.2010-01-02T00:00:00Z.obt
+    obs operator: {}
+
+driver:
+  do test prints: true
+
+local ensemble DA:
+  solver: EAKF
+  inflation:
+    rtps: 0.5
+    rtpp: 0.5
+    mult: 1.1
+  hybrid:
+    weight: 0.5
+    adaptive weight: true
+    weight sd: 0.1
+    scaling: -1.
+    static covariance:
+      covariance model: L95Error
+      date: 2010-01-02T00:00:00Z
+      length_scale: 1.0
+      standard_deviation: 0.6
+    static sample size: 20
+
+output:
+  datadir: Data
+  date: *date
+  exp: enkf_hybrid_adaptive.%{member}%
+  type: an
+
+test:
+  reference filename: testoutput/sequential_enkf_hybrid_adaptive.test
+  test output filename: testoutput/sequential_enkf_hybrid_adaptive.out

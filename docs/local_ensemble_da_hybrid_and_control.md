@@ -196,7 +196,8 @@ Not with `sequential.probit regression`, the QCEFF solver, `static localization 
 modulation), which reads the static part, observes it and estimates alpha and f_s; without
 `hybrid` nothing changes (all sequential and QCEFF tests unchanged).
 
-Checks (L95): `oops_l95_sequential_enkf_hybrid` (alpha 0.5, 20 samples of the L95 B);
+Checks (L95): `oops_l95_sequential_enkf_hybrid` (alpha 0.5, 20 samples of the L95 B), `..._adaptive`
+(alpha and f_s estimated: 0.22 and 1.55);
 `..._hybrid_w1(_compare)`: weight 1 with the hybrid path kept equals the plain EAKF (1e-7, float
 H(x)); `oops_l95_eakf_hybrid_oneobs` / `letkf_hybrid_oneobs` / `hybrid_oneobs_compare`: one
 observation without localization, the hybrid EAKF and the hybrid LETKF give the same mean,

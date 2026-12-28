@@ -358,6 +358,8 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   mask.mask(this->omb_);
   mask.mask(*this->invVarR_);
   for (size_t jm = 0; jm < this->Yb_->size(); ++jm) mask.mask(this->Yb_->getData(jm));
+  // hybrid: alpha and f_s (fixed, or estimated from the innovations) before the loop
+  if (this->hybridInUse()) this->prepareUpdate();
   const bool hybrid = this->hybridInUse();
   if (hybrid) {
     for (size_t js = 0; js < this->hybridStaticHofX().size(); ++js) {
