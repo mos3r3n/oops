@@ -49,6 +49,7 @@
 #include "oops/base/ObsSpaces.h"
 #include "oops/base/State4D.h"
 #include "oops/base/StateSet.h"
+#include "oops/generic/Diffusion.h"
 #include "oops/generic/VerticalLocEV.h"
 #include "oops/interface/GeometryIterator.h"
 #include "oops/interface/ObsDataVector.h"
@@ -407,6 +408,10 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   std::vector<std::unique_ptr<VerticalLocEV_>> bandVertloc_;  ///< null: the ensemble's
   std::vector<size_t> bandNeig_;              ///< eigenvectors of each band (<= neig_)
   std::vector<std::unique_ptr<IncrementSet_>> bandPert_;     ///< band anomalies (increment vars)
+  std::vector<Variables> bandVars_;           ///< variables of each band
+  bool bandsFiltered_ = false;                ///< bands filtered online from the members
+  std::vector<double> bandFilterScale_;       ///< Gaussian std (m) of each band's low-pass
+  std::vector<std::unique_ptr<Diffusion>> bandFilter_;  ///< low-pass of each band
   std::vector<std::unique_ptr<DeparturesEnsemble_>> HZband_;  ///< modulated band H(x) perts.
   std::vector<std::unique_ptr<ObsLocalizations_>> bandObsloc_;  ///< per band
   std::vector<std::vector<bool>> bandUsed_;   ///< [band][obs space]: band seen by the obs space
@@ -511,8 +516,12 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
                                 const std::vector<const ObsLocalizations_ *> & locs,
                                 const std::vector<const std::vector<bool> *> & used,
                                 const std::string & method, std::vector<Eigen::RowVectorXf> & a);
-  /// SDL: read the band members/perturbations (anomalies about the band mean)
-  void readBands();
+  /// SDL: read the band members/perturbations (anomalies about the band mean), or filter the
+  /// bands online from the anomalies of \p ens_xx ("filter")
+  void readBands(const StateSet_ & ens_xx);
+  /// SDL "filter": band b = S_b x - S_p x with S_b the diffusion low-pass of band b and p the
+  /// previous band with the same variable (S_p = 0 for the first)
+  void filterBands(const StateSet_ & ens_xx);
   /// SDL: observe the modulated bands of member \p iens with \p observe(dz, out) and subtract
   /// the bands from \p dx (which becomes the residual); fills HZband_
   template <typename OBSERVE>
@@ -742,7 +751,7 @@ Observations<OBS> AugmentedLocalEnsembleSolver<MODEL, OBS>::computeHofX(const St
   // no vertical modulation and no bands: the columns are the members, H(Z) = Yb (no extra H(x))
   const bool membersAsColumns = vertloc_.identity() && !sdlNow;
   if (sdlNow) {
-    readBands();
+    readBands(ens_xx);
     HZband_.clear();
     for (size_t b = 0; b < bandPert_.size(); ++b) {
       HZband_.push_back(std::make_unique<DeparturesEnsemble_>(this->obspaces_,

@@ -90,6 +90,8 @@ list( APPEND qg_testinput
   testinput/geovals.yaml
   testinput/getvalues.yaml
   testinput/getkf.yaml
+  testinput/getkf_sdl_filter.yaml
+  testinput/getkf_sdl_filter_identical.yaml
   testinput/hofx.yaml
   testinput/hofx_tinterp.yaml
   testinput/hofx3d.yaml
@@ -204,6 +206,8 @@ list( APPEND qg_testoutput
   testoutput/gen_hybrid_linear_model_coeffs_pseudo.test
   testoutput/gen_hybrid_linear_model_coeffs_with_subtimestep.test
   testoutput/getkf.test
+  testoutput/getkf_sdl_filter.test
+  testoutput/getkf_sdl_filter_identical.test
   testoutput/hofx.test
   testoutput/hofx_tinterp.test
   testoutput/hofx3d.test
@@ -1028,6 +1032,18 @@ ecbuild_add_test( TARGET oops_qg_getkf
                   COMMAND  qg_etkf.x
                   OMP 2
                   TEST_DEPENDS oops_qg_make_obs_4d oops_qg_gen_ens_pert_B )
+
+# Scale-dependent localization with the bands filtered online (oops::Diffusion low-passes)
+ecbuild_add_test( TARGET oops_qg_getkf_sdl_filter
+                  ARGS testinput/getkf_sdl_filter.yaml
+                  COMMAND  qg_etkf.x
+                  TEST_DEPENDS oops_qg_make_obs_4d_12h oops_qg_gen_ens_pert_B )
+
+# Same bands with identical localizations and method R: equals the plain GETKF (getkf.test)
+ecbuild_add_test( TARGET oops_qg_getkf_sdl_filter_identical
+                  ARGS testinput/getkf_sdl_filter_identical.yaml
+                  COMMAND  qg_etkf.x
+                  TEST_DEPENDS oops_qg_make_obs_4d_12h oops_qg_gen_ens_pert_B )
 
 ecbuild_add_test( TARGET oops_qg_letkf_crossvalid
                   ARGS testinput/letkf_crossvalid.yaml

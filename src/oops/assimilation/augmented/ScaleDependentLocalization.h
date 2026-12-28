@@ -19,7 +19,11 @@
 #include <utility>
 #include <vector>
 
+#include "atlas/array.h"
+#include "atlas/field.h"
 #include "oops/assimilation/AugmentedLocalEnsembleSolver.h"
+#include "oops/generic/Diffusion.h"
+#include "oops/util/FieldSetOperations.h"
 
 namespace oops {
 
@@ -56,9 +60,11 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::setupScaleBands(
         throw eckit::BadValue("scale dependent localization: band name `" + name +
                               "` is reserved or repeated", Here());
       }
-      if (bc.has("members") == bc.has("perturbations")) {
+      if (static_cast<int>(bc.has("members")) + static_cast<int>(bc.has("perturbations")) +
+          static_cast<int>(bc.has("filter")) != 1) {
         throw eckit::BadValue("scale dependent localization: band `" + name + "` needs exactly "
-                              "one of `members` (filtered states) or `perturbations`", Here());
+                              "one of `members` (filtered states), `perturbations` or `filter` "
+                              "(filtered online from the members)", Here());
       }
       bandNames_.push_back(name);
       if (vertloc_.identity() && bc.has("vertical localization")) {
@@ -85,6 +91,50 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::setupScaleBands(
                   << bandNeig_.back() << " vertical eigenvectors ("
                   << (bandVertloc_.back() ? "own" : "ensemble's") << " vertical localization)"
                   << std::endl;
+    }
+    // Online filtering ("filter"): every band is low-pass filtered from the member anomalies
+    // with the explicit diffusion of oops::Diffusion (Gaussian of std L_b, mass conserving,
+    // constants unchanged), the bands from the largest scales down: x_b = S_b x - S_{b-1} x, so
+    // x = sum_b x_b + x_res with x_res = x - S_{B-1} x (per variable, over the bands that hold it)
+    size_t nfilt = 0;
+    for (const eckit::LocalConfiguration & bc : bandConfs_) nfilt += bc.has("filter");
+    if (nfilt > 0) {
+      if (nfilt != bandConfs_.size()) {
+        throw eckit::BadValue("scale dependent localization: either all bands have a `filter` "
+                              "or none", Here());
+      }
+      std::shared_ptr<Diffusion::DerivedGeom> dgeom;
+      for (size_t b = 0; b < bandConfs_.size(); ++b) {
+        const eckit::LocalConfiguration fc = bandConfs_[b].getSubConfiguration("filter");
+        const std::string method = fc.getString("method", "diffusion");
+        if (method != "diffusion") {
+          throw eckit::BadValue("scale dependent localization: band `" + bandNames_[b] +
+                                "` filter method must be diffusion", Here());
+        }
+        const double scale = fc.getDouble("horizontal length scale");
+        if (!(scale > 0.0)) {
+          throw eckit::BadValue("scale dependent localization: band `" + bandNames_[b] +
+                                "` filter.horizontal length scale must be positive", Here());
+        }
+        if (b > 0 && !(scale < bandFilterScale_.back())) {
+          throw eckit::BadValue("scale dependent localization: the filter scales must decrease "
+                                "from band to band (largest scales first)", Here());
+        }
+        bandFilterScale_.push_back(scale);
+        if (!dgeom) dgeom = Diffusion::calculateDerivedGeom(this->geometry_.generic());
+        bandFilter_.push_back(std::make_unique<Diffusion>(this->geometry_.generic(), dgeom));
+        const atlas::FunctionSpace & fsp = this->geometry_.generic().functionSpace();
+        atlas::Field hz = fsp.createField<double>(atlas::option::name("hzScales") |
+                                                  atlas::option::levels(1));
+        atlas::array::make_view<double, 2>(hz).assign(scale);
+        atlas::FieldSet params;
+        params.add(hz);
+        bandFilter_.back()->setParameters(params);
+        Log::info() << "Scale dependent localization: band " << bandNames_[b]
+                    << " filtered online, diffusion low-pass of Gaussian std " << scale
+                    << " m (minus the next larger band)" << std::endl;
+      }
+      bandsFiltered_ = true;
     }
     // Perturbation update: "full" (default) Xa = Xb + Xc Wa, then the posterior inflation of
     // "local ensemble DA.inflation"; "bands": Xa_g = X_g + Z_g Wa for every band g (residual
@@ -141,9 +191,13 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::setupScaleBands(
 // -----------------------------------------------------------------------------
 
 template <typename MODEL, typename OBS>
-void AugmentedLocalEnsembleSolver<MODEL, OBS>::readBands() {
+void AugmentedLocalEnsembleSolver<MODEL, OBS>::readBands(const StateSet_ & ens_xx) {
   util::Timer timer(classname(), "readBands");
   bandPert_.clear();
+  if (bandsFiltered_) {
+    filterBands(ens_xx);
+    return;
+  }
   for (size_t b = 0; b < bandConfs_.size(); ++b) {
     const eckit::LocalConfiguration & bc = bandConfs_[b];
     const std::string what = "scale dependent localization: band " + bandNames_[b];
@@ -161,6 +215,105 @@ void AugmentedLocalEnsembleSolver<MODEL, OBS>::readBands() {
     bandPert_.push_back(onIncrementVariables(*pin, bvars));
     Log::info() << "Scale dependent localization: band " << bandNames_[b]
                 << " read for " << bvars << std::endl;
+  }
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void AugmentedLocalEnsembleSolver<MODEL, OBS>::filterBands(const StateSet_ & ens_xx) {
+  util::Timer timer(classname(), "filterBands");
+  const size_t nb = bandConfs_.size();
+  const eckit::mpi::Comm & comm = this->geometry_.getComm();
+  // band variables and their union
+  std::vector<Variables> bvars;
+  Variables uvars;
+  for (size_t b = 0; b < nb; ++b) {
+    bvars.push_back(incrementSubset(bandConfs_[b], "variables",
+                                    "scale dependent localization: band " + bandNames_[b]));
+    uvars += bvars.back();
+  }
+  // member anomalies about the ensemble mean
+  if (ens_xx.ens_size() != nens_) {
+    throw eckit::BadValue("scale dependent localization filter: the background ensemble has " +
+                          std::to_string(ens_xx.ens_size()) + " members on this task, not " +
+                          std::to_string(nens_), Here());
+  }
+  std::vector<int> members(nens_);
+  std::iota(members.begin(), members.end(), 0);
+  const IncrementSet_ X(ens_xx, ens_xx.ens_mean(), uvars, members);
+  const size_t ntimes = X.time_size();
+
+  // low-pass of every band, S_b x
+  std::vector<std::unique_ptr<IncrementSet_>> lp;
+  for (size_t b = 0; b < nb; ++b) {
+    lp.push_back(std::make_unique<IncrementSet_>(X, true));
+    for (size_t j = 0; j < nens_; ++j) {
+      for (size_t it = 0; it < ntimes; ++it) {
+        atlas::FieldSet fs;
+        (*lp[b])(it, j).toFieldSet(fs);
+        bandFilter_[b]->multiply(fs, Diffusion::Mode::HorizontalOnly);
+        (*lp[b])(it, j).fromFieldSet(fs);
+      }
+    }
+  }
+
+  // x_b = S_b x - S_p x, p the previous band holding the variable; spread fractions
+  std::vector<std::vector<double>> frac(nb, std::vector<double>(uvars.size(), 0.0));
+  std::vector<double> total(uvars.size(), 0.0);
+  for (size_t b = 0; b < nb; ++b) {
+    auto band = std::make_unique<IncrementSet_>(this->geometry_, bvars[b], X.times(),
+                                                X.commTime(), members);
+    for (size_t j = 0; j < nens_; ++j) {
+      for (size_t it = 0; it < ntimes; ++it) {
+        atlas::FieldSet fb, fl;
+        (*band)(it, j).toFieldSet(fb);
+        (*lp[b])(it, j).toFieldSet(fl);
+        std::vector<atlas::FieldSet> fprev(b);
+        for (size_t iv = 0; iv < bvars[b].size(); ++iv) {
+          const std::string & v = bvars[b][iv].name();
+          auto vb = atlas::array::make_view<double, 2>(fb.field(v));
+          const auto vl = atlas::array::make_view<const double, 2>(fl.field(v));
+          for (atlas::idx_t n = 0; n < vb.shape(0); ++n) {
+            for (atlas::idx_t l = 0; l < vb.shape(1); ++l) vb(n, l) = vl(n, l);
+          }
+          for (size_t p = b; p-- > 0;) {
+            if (!bvars[p].has(v)) continue;
+            if (fprev[p].empty()) (*lp[p])(it, j).toFieldSet(fprev[p]);
+            const auto vp = atlas::array::make_view<const double, 2>(fprev[p].field(v));
+            for (atlas::idx_t n = 0; n < vb.shape(0); ++n) {
+              for (atlas::idx_t l = 0; l < vb.shape(1); ++l) vb(n, l) -= vp(n, l);
+            }
+            break;
+          }
+          const size_t iu = uvars.find(v);
+          frac[b][iu] += util::dotProductFields(fb.field(v), fb.field(v), comm);
+        }
+        (*band)(it, j).fromFieldSet(fb);
+      }
+    }
+    bandPert_.push_back(onIncrementVariables(*band, bvars[b]));
+  }
+  for (size_t j = 0; j < nens_; ++j) {
+    for (size_t it = 0; it < ntimes; ++it) {
+      atlas::FieldSet fx;
+      X(it, j).toFieldSet(fx);
+      for (size_t iu = 0; iu < uvars.size(); ++iu) {
+        total[iu] += util::dotProductFields(fx.field(uvars[iu].name()),
+                                            fx.field(uvars[iu].name()), comm);
+      }
+    }
+  }
+  for (size_t b = 0; b < nb; ++b) {
+    Log::info() << "Scale dependent localization: band " << bandNames_[b]
+                << " filtered (Gaussian std " << bandFilterScale_[b]
+                << " m), fraction of the ensemble variance:";
+    for (size_t iu = 0; iu < uvars.size(); ++iu) {
+      if (!bvars[b].has(uvars[iu].name())) continue;
+      Log::info() << " " << uvars[iu].name() << " "
+                  << (total[iu] > 0.0 ? frac[b][iu] / total[iu] : 0.0);
+    }
+    Log::info() << std::endl;
   }
 }
 

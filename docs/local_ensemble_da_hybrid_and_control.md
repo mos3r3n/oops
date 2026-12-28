@@ -296,6 +296,41 @@ A band missing from `band obs localizations` uses the observer's `obs localizati
 not listed in a band's `variables` are zero in the band, i.e. entirely in the residual
 (hydrometeors, reflectivity).
 
+### Bands filtered online (`filter`)
+
+Instead of `members` or `perturbations` files, every band can be filtered online from the
+background member anomalies (about the ensemble mean) with the explicit pseudo-diffusion of
+`oops::Diffusion` (`oops/generic/Diffusion.h`, the operator behind the SABER `diffusion` block).
+`S_b` is a low-pass of Gaussian standard deviation `L_b` (`horizontal length scale`, m): it
+conserves the area integral and leaves constants unchanged. The bands are listed from the largest
+scales down (`L_b` must decrease) and are differences of successive low-passes,
+
+    x_1 = S_1 x,   x_b = S_b x - S_(b-1) x,   x_res = x - S_(B-1) x
+
+per variable (`S_(b-1)` is the previous band holding that variable), so the bands add up to the
+members exactly. Either all bands have a `filter` or none. No band files and no `process_perts`
+run are needed; the band variance fractions are written to the log
+("fraction of the ensemble variance").
+
+```yaml
+  scale dependent localization:
+    bands:
+    - name: large
+      filter:
+        horizontal length scale: 300e3   # Gaussian std of the low-pass (m)
+    - name: medium
+      filter:
+        horizontal length scale: 80e3
+      variables: [...]                   # optional, as for files
+```
+
+Cost: the explicit scheme needs `n = 2 (L_b / dx_min)^2` iterations (rounded up to even; printed
+as "Diffusion: horizontal iterations"), each a halo exchange and one pass over the edges and
+levels, for every member, band and variable. For a band much wider than the grid spacing (e.g.
+300 km on a 3 km mesh, n = 20000) this is expensive; filtering offline (`process_perts`, spectral
+filter) or on a coarser mesh is then cheaper. The model geometry must give an atlas NodeColumns
+(with mesh) or StructuredColumns function space, ideally with an `area` field (MPAS-JEDI: yes).
+
 ## Code structure: hybrid and SDL in both the LETKF and the GETKF
 
 The hybrid and the scale-dependent localization live in a shared base class,
