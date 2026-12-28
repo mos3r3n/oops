@@ -106,7 +106,7 @@ inline const std::map<std::string, std::vector<std::string>> & knownKeys() {
     {"cross validation", {"number of subensembles"}},
     {"hybrid", {"static members", "static perturbations", "static perturbation variables",
                 "static covariance", "static sample size", "static sample seed",
-                "static samples output", "remove perturbation mean",
+                "static samples output", "remove perturbation mean", "update static part",
                 "weight", "keep static part at weight 1",
                 "adaptive weight", "weight sd", "weight file", "minimum weight", "scaling",
                 "scaling obs spaces", "weight obs spaces", "estimation obs spaces",
@@ -293,7 +293,8 @@ inline std::string summary(const eckit::Configuration & config) {
     os << std::endl;
     if (led.has("hybrid")) {
       const eckit::LocalConfiguration h(led, "hybrid");
-      os << "  hybrid B      : blended EAKF variance and regression (static part not updated), "
+      os << "  hybrid B      : blended EAKF variance and regression (static part "
+         << (h.getBool("update static part", true) ? "updated" : "not updated, DART") << "), "
          << "weight " << h.getDouble("weight", 0.5)
          << (h.getBool("adaptive weight", false) ? " (adaptive)" : " (fixed)") << std::endl;
     }

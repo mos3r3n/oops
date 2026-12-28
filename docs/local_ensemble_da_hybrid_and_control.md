@@ -186,9 +186,21 @@ observation, in the sequential loop:
 * every regression coefficient, onto the state and onto the observations not assimilated yet,
   is [alpha cov_e + (1 - alpha) f_s cov_s] / P_h, with the same localization; sampling error
   correction (if any) uses the members' correlation and multiplies the hybrid coefficient;
-* only the members are updated: the static anomalies and their H(x) stay the prior during the
-  whole loop (DART's approximation: B_s is not reduced by the observations already
-  assimilated). The prior inflation (mult) applies to the members, as alpha m P_e.
+* `update static part: true` (default): the static anomalies, at the grid points and in
+  observation space, get the same square-root update as the members' perturbations (scaled by
+  sqrt(R / (P_h + R)) at the observation, regressed with the hybrid coefficients), so that
+  cov_s is reduced by the observations already assimilated. This is the serial EnSRF of the
+  augmented ensemble: without localization its mean is the batch Kalman mean of P_h, the same
+  as the hybrid LETKF's (L95, 120 observations: EAKF 1.5e-6, LETKF 5.6e-6 from the exact mean
+  for an increment of 1.6). Cost: N_s more columns in the state and obs-prior updates.
+* `update static part: false`: the static part stays the prior during the whole loop (DART's
+  hybrid EAKF). With dense observations or a dominant static part the same static covariance
+  corrects the mean again for every nearby observation and overshoots: L95, alpha 0.1, f_s 20
+  / 60: analysis RMSE 0.080 / 0.082 against 0.013 / 0.008 with the update (hybrid LETKF 0.017 /
+  0.008); without localization the mean is 0.48 away from the Kalman mean (increment 1.6). In
+  MPAS-JEDI eakf_hybrid (alpha 0.1, f_s 61, estimated) the sonde analysis fit (2.96) was worse
+  than the background (2.71).
+* The prior inflation (mult) applies to the members, as alpha m P_e.
 
 Not with `sequential.probit regression`, the QCEFF solver, `static localization method`,
 `modulate static members`, `static vertical localization` or `perturbation update: hybrid`
@@ -196,7 +208,9 @@ Not with `sequential.probit regression`, the QCEFF solver, `static localization 
 modulation), which reads the static part, observes it and estimates alpha and f_s; without
 `hybrid` nothing changes (all sequential and QCEFF tests unchanged).
 
-Checks (L95): `oops_l95_sequential_enkf_hybrid` (alpha 0.5, 20 samples of the L95 B), `..._adaptive`
+Checks (L95): `oops_l95_eakf_hybrid_noloc` / `letkf_hybrid_noloc` / `hybrid_noloc_compare` (all
+observations, no localization: the same mean, 2e-5); `..._sequential_enkf_hybrid_dart` (static part not
+updated); `oops_l95_sequential_enkf_hybrid` (alpha 0.5, 20 samples of the L95 B), `..._adaptive`
 (alpha and f_s estimated: 0.22 and 1.55);
 `..._hybrid_w1(_compare)`: weight 1 with the hybrid path kept equals the plain EAKF (1e-7, float
 H(x)); `oops_l95_eakf_hybrid_oneobs` / `letkf_hybrid_oneobs` / `hybrid_oneobs_compare`: one

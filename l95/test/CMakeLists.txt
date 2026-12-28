@@ -159,6 +159,9 @@ list( APPEND l95_test_input
   testinput/qceff_rhf.yaml
   testinput/sequential_enkf.yaml
   testinput/sequential_enkf_hybrid.yaml
+  testinput/sequential_enkf_hybrid_dart.yaml
+  testinput/eakf_hybrid_noloc.yaml
+  testinput/letkf_hybrid_noloc.yaml
   testinput/sequential_enkf_hybrid_adaptive.yaml
   testinput/sequential_enkf_hybrid_w1.yaml
   testinput/eakf_hybrid_oneobs.yaml
@@ -294,6 +297,9 @@ list( APPEND l95_testoutput
   testoutput/truth.test
   testoutput/sequential_enkf.test
   testoutput/sequential_enkf_hybrid.test
+  testoutput/sequential_enkf_hybrid_dart.test
+  testoutput/eakf_hybrid_noloc.test
+  testoutput/letkf_hybrid_noloc.test
   testoutput/sequential_enkf_hybrid_adaptive.test
   testoutput/sequential_enkf_hybrid_w1.test
   testoutput/eakf_hybrid_oneobs.test
@@ -1179,6 +1185,31 @@ ecbuild_add_test( TARGET oops_l95_sequential_enkf_hybrid_adaptive
                   COMMAND l95_letkf.x
                   ARGS testinput/sequential_enkf_hybrid_adaptive.yaml
                   TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+# hybrid EAKF with the static part not updated (DART)
+ecbuild_add_test( TARGET oops_l95_sequential_enkf_hybrid_dart
+                  COMMAND l95_letkf.x
+                  ARGS testinput/sequential_enkf_hybrid_dart.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+# all observations without localization: the hybrid EAKF (static part updated) and the hybrid
+# LETKF give the same (batch Kalman) mean
+ecbuild_add_test( TARGET oops_l95_eakf_hybrid_noloc
+                  COMMAND l95_letkf.x
+                  ARGS testinput/eakf_hybrid_noloc.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+ecbuild_add_test( TARGET oops_l95_letkf_hybrid_noloc
+                  COMMAND l95_letkf.x
+                  ARGS testinput/letkf_hybrid_noloc.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+ecbuild_add_test( TARGET oops_l95_hybrid_noloc_compare
+                  TYPE SCRIPT
+                  COMMAND bash
+                  ARGS ${CMAKE_CURRENT_SOURCE_DIR}/compare_files.sh -t 2.e-5 Data/eakf_hybrid_noloc
+                       Data/letkf_hybrid_noloc .an.2010-01-02T00:00:00Z.l95 000
+                  TEST_DEPENDS oops_l95_eakf_hybrid_noloc oops_l95_letkf_hybrid_noloc )
 
 # hybrid EAKF at weight 1 (hybrid code path kept): the plain EAKF
 ecbuild_add_test( TARGET oops_l95_sequential_enkf_hybrid_w1
