@@ -25,7 +25,7 @@ output control increment: {...}  # optional
   (`hofx_control0`, `ombg_control`); obs rejected by the ensemble H(x) stay rejected.
 * With `read HX from disk`, `hofx_control0` must have been written by the observer job.
 
-## 2. Hybrid covariance with a static ensemble (deterministic GETKF only)
+## 2. Hybrid covariance with a static ensemble (deterministic GETKF and LETKF; EAKF: 2.2)
 
 The modulated dynamic ensemble Z_e is augmented with the anomalies X_s of N_s static (e.g.
 climatological) states:
@@ -173,6 +173,35 @@ a variational run: SABER BUMP NICAS with StdDev / vertical balance, or a model's
   0.605, 0.132, 0.007 (B: 0.607, 0.135, 0.011); `oops_util_random_seed(_1pe)`: restoring the
   generators, reproducible and distinct streams, one per task. MPAS-JEDI:
   `lgetkf_hybrid_bsample` (BUMP B of `parameters_bumpcov`, 1 task).
+
+### 2.2 Hybrid EAKF (2026-12-28)
+
+`solver: EAKF` takes `local ensemble DA.hybrid` (static members, perturbation files or
+`static covariance`; weight, adaptive weight, scaling as for the LETKF/GETKF), as DART's hybrid
+EAKF (El Gharamti 2021; DART branch `hybrid-main`, `update_from_hybobs_inc`). For each
+observation, in the sequential loop:
+
+* prior variance P_h = alpha var_e(y) + (1 - alpha) f_s var_s(y); the EAKF increments of the
+  members use it (mean shift P_h/(P_h + R) d, perturbations scaled by sqrt(R/(P_h + R)));
+* every regression coefficient, onto the state and onto the observations not assimilated yet,
+  is [alpha cov_e + (1 - alpha) f_s cov_s] / P_h, with the same localization; sampling error
+  correction (if any) uses the members' correlation and multiplies the hybrid coefficient;
+* only the members are updated: the static anomalies and their H(x) stay the prior during the
+  whole loop (DART's approximation: B_s is not reduced by the observations already
+  assimilated). The prior inflation (mult) applies to the members, as alpha m P_e.
+
+Not with `sequential.probit regression`, the QCEFF solver, `static localization method`,
+`modulate static members`, `static vertical localization` or `perturbation update: hybrid`
+(refused). The sequential solvers now derive from AugmentedLocalEnsembleSolver (no vertical
+modulation), which reads the static part, observes it and estimates alpha and f_s; without
+`hybrid` nothing changes (all sequential and QCEFF tests unchanged).
+
+Checks (L95): `oops_l95_sequential_enkf_hybrid` (alpha 0.5, 20 samples of the L95 B);
+`..._hybrid_w1(_compare)`: weight 1 with the hybrid path kept equals the plain EAKF (1e-7, float
+H(x)); `oops_l95_eakf_hybrid_oneobs` / `letkf_hybrid_oneobs` / `hybrid_oneobs_compare`: one
+observation without localization, the hybrid EAKF and the hybrid LETKF give the same mean,
+both equal to the Kalman mean with P_h computed from the files (EAKF 1.7e-6, LETKF 1.7e-7 for
+an increment of 1.4; the EAKF keeps the H(x) in single precision).
 
 ## Scale-dependent localization (scale bands, sum form)
 

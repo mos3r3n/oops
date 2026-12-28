@@ -36,6 +36,11 @@ class EAKFSolver : public SequentialEnsembleSolver<MODEL, OBS> {
   /// EAKF increments of the observation prior ensemble \p yb_k for one observation
   static void eakfIncrement(const Eigen::VectorXf & yb_k, const double omb_k,
                             const double oberr_variance_k, Eigen::VectorXf & delta_y_k);
+  /// The same with the prior variance \p priorVariance (hybrid: alpha var_e + (1 - alpha) f_s
+  /// var_s, as DART's obs_increment_eakf with the hybrid variance)
+  static void eakfIncrement(const Eigen::VectorXf & yb_k, const double omb_k,
+                            const double oberr_variance_k, const double priorVariance,
+                            Eigen::VectorXf & delta_y_k);
 
  protected:
   void obsEnsembleUpdate(const Eigen::VectorXf & yb_k,
@@ -45,6 +50,11 @@ class EAKFSolver : public SequentialEnsembleSolver<MODEL, OBS> {
                          const size_t obsspace_k,
                          const size_t obsvar_k,
                          Eigen::VectorXf & delta_y_k) override;
+  void obsEnsembleUpdateHybrid(const Eigen::VectorXf & yb_k, const double omb_k,
+                               const double oberr_variance_k, const double priorVariance,
+                               Eigen::VectorXf & delta_y_k) override {
+    eakfIncrement(yb_k, omb_k, oberr_variance_k, priorVariance, delta_y_k);
+  }
 };
 
 // -----------------------------------------------------------------------------
@@ -76,6 +86,17 @@ void EAKFSolver<MODEL, OBS>::eakfIncrement(const Eigen::VectorXf & yb_k, const d
 
   // sample variance (unbiased)
   const double Pb = (yb_d.array() - yb_mean).square().sum() / (N - 1);
+  eakfIncrement(yb_k, omb_k, oberr_variance_k, Pb, delta_y_k);
+}
+
+// -----------------------------------------------------------------------------
+
+template <typename MODEL, typename OBS>
+void EAKFSolver<MODEL, OBS>::eakfIncrement(const Eigen::VectorXf & yb_k, const double omb_k,
+                                           const double oberr_variance_k, const double Pb,
+                                           Eigen::VectorXf & delta_y_k) {
+  const Eigen::Index N = yb_k.size();
+  const double yb_mean = yb_k.cast<double>().mean();
   if (Pb <= 0.0) {
     // hopefully we never get here, but just in case, exit gracefully
     delta_y_k.setZero();

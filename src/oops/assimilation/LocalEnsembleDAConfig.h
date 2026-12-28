@@ -155,9 +155,25 @@ inline void checkConfiguration(const eckit::Configuration & config) {
   const std::vector<std::string> exts{"hybrid", "scale dependent localization", "lpf"};
   for (const std::string & ext : exts) {
     if (!led.has(ext)) continue;
+    if (ext == std::string("hybrid") && solver == "EAKF") {
+      // hybrid EAKF (DART, El Gharamti 2021): blended variance and regression
+      const eckit::LocalConfiguration h(led, "hybrid");
+      if (led.getBool("sequential.probit regression", false)) {
+        fail("'hybrid' does not work with 'sequential.probit regression'");
+      }
+      for (const std::string k : {"static localization method", "modulate static members",
+                                  "static vertical localization"}) {
+        if (h.has(k)) fail("'hybrid." + k + "' is not used by the EAKF; remove it");
+      }
+      if (h.getString("perturbation update", "ensemble") != "ensemble") {
+        fail("'hybrid.perturbation update' must be 'ensemble' with the EAKF");
+      }
+      continue;
+    }
     if (sequential || stochastic) {
       fail("'" + ext + "' works with the Deterministic LETKF and GETKF (and LPF) only; "
-           "remove it or change the solver");
+           "remove it or change the solver" +
+           std::string(ext == "hybrid" ? " (the EAKF also takes 'hybrid')" : ""));
     }
     if (nerger && ext != std::string("hybrid")) {
       fail("'" + ext + "' does not work with 'use nerger regulation'");
@@ -275,6 +291,12 @@ inline std::string summary(const eckit::Configuration & config) {
       os << " (state transform " << seq.getString("state transform", "rank histogram") << ")";
     }
     os << std::endl;
+    if (led.has("hybrid")) {
+      const eckit::LocalConfiguration h(led, "hybrid");
+      os << "  hybrid B      : blended EAKF variance and regression (static part not updated), "
+         << "weight " << h.getDouble("weight", 0.5)
+         << (h.getBool("adaptive weight", false) ? " (adaptive)" : " (fixed)") << std::endl;
+    }
     if (solver == "QCEFF") {
       const eckit::LocalConfiguration q = led.has("qceff") ?
           eckit::LocalConfiguration(led, "qceff") : eckit::LocalConfiguration();

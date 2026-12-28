@@ -158,6 +158,10 @@ list( APPEND l95_test_input
   testinput/qceff_probit.yaml
   testinput/qceff_rhf.yaml
   testinput/sequential_enkf.yaml
+  testinput/sequential_enkf_hybrid.yaml
+  testinput/sequential_enkf_hybrid_w1.yaml
+  testinput/eakf_hybrid_oneobs.yaml
+  testinput/letkf_hybrid_oneobs.yaml
   testinput/sequential_enkf_adaptive_inflation.yaml
   testinput/sequential_enkf_sec.yaml
   testinput/simplifiedl95_DRGMRESR.yaml
@@ -180,6 +184,7 @@ list( APPEND l95_test_input
 )
 
 list( APPEND l95_test_data
+  oneobs3d.2010-01-02T00:00:00Z.obt
   forecast.an.2010-01-01T00:00:00Z.l95
   truth.an.2010-01-01T00:00:00Z.l95
   truth.fc.2010-01-01T00:00:00Z.PT3H.l95
@@ -287,6 +292,10 @@ list( APPEND l95_testoutput
   testoutput/preemptive_letkf0.test
   testoutput/truth.test
   testoutput/sequential_enkf.test
+  testoutput/sequential_enkf_hybrid.test
+  testoutput/sequential_enkf_hybrid_w1.test
+  testoutput/eakf_hybrid_oneobs.test
+  testoutput/letkf_hybrid_oneobs.test
   testoutput/sequential_enkf_adaptive_inflation.test
   testoutput/sequential_enkf_sec.test
   testoutput/qceff_rhf.test
@@ -1157,6 +1166,43 @@ ecbuild_add_test( TARGET test_l95_sequential_enkf
                   COMMAND l95_letkf.x
                   ARGS testinput/sequential_enkf.yaml
                   TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+# hybrid EAKF (DART): blended variance and regression, static members drawn from the L95 B
+ecbuild_add_test( TARGET oops_l95_sequential_enkf_hybrid
+                  COMMAND l95_letkf.x
+                  ARGS testinput/sequential_enkf_hybrid.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+# hybrid EAKF at weight 1 (hybrid code path kept): the plain EAKF
+ecbuild_add_test( TARGET oops_l95_sequential_enkf_hybrid_w1
+                  COMMAND l95_letkf.x
+                  ARGS testinput/sequential_enkf_hybrid_w1.yaml
+                  TEST_DEPENDS oops_l95_makeobs3d oops_l95_genenspert )
+
+ecbuild_add_test( TARGET oops_l95_sequential_enkf_hybrid_w1_compare
+                  TYPE SCRIPT
+                  COMMAND bash
+                  ARGS ${CMAKE_CURRENT_SOURCE_DIR}/compare_files.sh -t 1.e-6 Data/enkf
+                       Data/enkf_hybrid_w1 .an.2010-01-02T00:00:00Z.l95 001 002 003 004 005
+                  TEST_DEPENDS test_l95_sequential_enkf oops_l95_sequential_enkf_hybrid_w1 )
+
+# one observation without localization: the hybrid EAKF and LETKF give the same mean
+ecbuild_add_test( TARGET oops_l95_eakf_hybrid_oneobs
+                  COMMAND l95_letkf.x
+                  ARGS testinput/eakf_hybrid_oneobs.yaml
+                  TEST_DEPENDS oops_l95_genenspert )
+
+ecbuild_add_test( TARGET oops_l95_letkf_hybrid_oneobs
+                  COMMAND l95_letkf.x
+                  ARGS testinput/letkf_hybrid_oneobs.yaml
+                  TEST_DEPENDS oops_l95_genenspert )
+
+ecbuild_add_test( TARGET oops_l95_hybrid_oneobs_compare
+                  TYPE SCRIPT
+                  COMMAND bash
+                  ARGS ${CMAKE_CURRENT_SOURCE_DIR}/compare_files.sh -t 1.e-5 Data/eakf_hybrid_oneobs
+                       Data/letkf_hybrid_oneobs .an.2010-01-02T00:00:00Z.l95 000
+                  TEST_DEPENDS oops_l95_eakf_hybrid_oneobs oops_l95_letkf_hybrid_oneobs )
 
 # EAKF with the adaptive inflation (Anderson 2009) from the LETKF one as prior
 ecbuild_add_test( TARGET test_l95_sequential_enkf_adaptive_inflation

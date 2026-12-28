@@ -175,6 +175,17 @@ class AugmentedLocalEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
   void obsBackgroundCovariance(
       typename EnKFBiasCorrection<MODEL, OBS>::ObsCovarianceParts & parts) override;
 
+  /// Hybrid, for solvers with their own update (sequential EAKF): the static part once
+  /// prepareUpdate has run (alpha, f_s), its H(x) perturbations (static members x serial
+  /// values, unscaled) and its anomalies at a grid point on the layout of \p bkg (unscaled)
+  bool hybridInUse() const {return hybrid_ && HXs_ != nullptr;}
+  double hybridWeight() const {return hybWeight_;}
+  double hybridStaticScaling() const {return hybScaling_;}
+  size_t hybridStaticSize() const {return nstatic_;}
+  DeparturesEnsemble_ & hybridStaticHofX() {ASSERT(HXs_); return *HXs_;}
+  Eigen::MatrixXd hybridStaticAt(const IncrementSet_ & bkg, const GeometryIterator_ & i,
+                                 size_t itime) const {return staticLocal(bkg, i, itime);}
+
   /// Also check the column (modulated, static and band) H(x) perturbations for non-finite values
   void checkObsSpaceFinite() const override {
     LocalEnsembleSolver<MODEL, OBS>::checkObsSpaceFinite();

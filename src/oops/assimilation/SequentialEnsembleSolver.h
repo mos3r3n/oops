@@ -30,6 +30,7 @@
 #include "oops/base/ObsSpaces.h"
 #include "oops/base/StateSet.h"
 
+#include "oops/assimilation/AugmentedLocalEnsembleSolver.h"
 #include "oops/assimilation/ETKFLinearAlgebra.h"
 #include "oops/assimilation/LocalEnsembleSolver.h"
 #include "oops/generic/qceff/QuantileConservingUpdate.h"
@@ -110,11 +111,22 @@ bool patchObs(const T &, std::vector<bool> &, std::false_type) {return false;}
 /// linearly in probit space onto the other observations and the state, which are mapped back
 /// at the end. Values with no prior spread are not transformed.
 ///
+/// Hybrid covariance ("local ensemble DA.hybrid", EAKF only), as DART's hybrid EAKF (El Gharamti
+/// 2021, DART hybrid-main): the static anomalies X_s and their H(x) come from
+/// AugmentedLocalEnsembleSolver (static members, perturbation files or samples of a static B;
+/// weight alpha and scaling f_s fixed or estimated from the innovations). For each observation
+/// the prior variance is alpha var_e + (1 - alpha) f_s var_s, which gives the EAKF observation
+/// increments, and every regression coefficient (onto the state and the observations not
+/// assimilated yet) is [alpha cov_e + (1 - alpha) f_s cov_s] / that variance, with the same
+/// localization; only the members are updated, the static part stays the prior (cov_s and
+/// var_s do not change during the loop). The prior inflation (mult) applies to the members.
+///
 /// TODO(Travis) We are using LocalEnsembleSolver as base class for SequentialEnsembleSolver
 /// mainly to  use the hofx code. Instead, LocalEnsembleSolver should have common
 /// components (which is most of it), pulled out into an EnsembleSolver class
 template <typename MODEL, typename OBS>
-class SequentialEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
+class SequentialEnsembleSolver : public AugmentedLocalEnsembleSolver<MODEL, OBS> {
+  typedef AugmentedLocalEnsembleSolver<MODEL, OBS> Base_;
   typedef Departures<OBS>             Departures_;
   typedef Geometry<MODEL>             Geometry_;
   typedef GeometryIterator<MODEL>     GeometryIterator_;
@@ -171,6 +183,17 @@ class SequentialEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
                                  const size_t obsvar_k,
                                  Eigen::VectorXf & delta_y_k) = 0;
 
+  /// Hybrid: observation increments of the members with the prior variance \p priorVariance
+  /// (alpha var_e + (1 - alpha) f_s var_s) instead of the ensemble variance (EAKF only)
+  virtual void obsEnsembleUpdateHybrid(const Eigen::VectorXf & /*yb_k*/,
+                                       const double /*omb_k*/,
+                                       const double /*oberr_variance_k*/,
+                                       const double /*priorVariance*/,
+                                       Eigen::VectorXf & /*delta_y_k*/) {
+    throw eckit::NotImplemented("local ensemble DA.hybrid: only the EAKF among the "
+                                "sequential solvers", Here());
+  }
+
   /// Called once after the loop over all observations (statistics of derived classes)
   virtual void finalizeUpdate() {}
 
@@ -200,6 +223,13 @@ class SequentialEnsembleSolver : public LocalEnsembleSolver<MODEL, OBS> {
     return spec;
   }
 
+  /// no vertical modulation (the hybrid static anomalies as they are)
+  static eckit::LocalConfiguration noVerticalModulation() {
+    eckit::LocalConfiguration c;
+    c.set("identity", true);
+    return c;
+  }
+
   bool orderByLocation_;
   bool probit_;
   bool stateKde_;   ///< probit transform of the state: KDE (true) or rank histogram
@@ -218,15 +248,21 @@ SequentialEnsembleSolver<MODEL, OBS>::SequentialEnsembleSolver(ObsSpaces_ & obsp
                                                      size_t nens,
                                                      const StateSet_ & xbmean,
                                                      const Variables & incvars)
-      : LocalEnsembleSolver<MODEL, OBS>(obspaces, geometry, config, nens, xbmean, incvars),
+      : Base_(obspaces, geometry, config, nens, xbmean, incvars, noVerticalModulation(), false,
+              false),
         orderByLocation_(false), probit_(false), stateKde_(false), cutoff_(0.0)
 {
-  for (const std::string key : {"hybrid", "scale dependent localization", "lpf"}) {
+  for (const std::string key : {"scale dependent localization", "lpf"}) {
     if (config.has("local ensemble DA." + key)) {
       throw eckit::NotImplemented("`local ensemble DA." + key + "` is not implemented for the "
                                   "sequential solvers (EAKF, QCEFF): use the deterministic LETKF "
                                   "or GETKF", Here());
     }
+  }
+  if (config.has("local ensemble DA.hybrid") &&
+      config.getString("local ensemble DA.solver", "") != "EAKF") {
+    throw eckit::NotImplemented("`local ensemble DA.hybrid` among the sequential solvers: the "
+                                "EAKF only", Here());
   }
   const eckit::LocalConfiguration seq = config.has("local ensemble DA.sequential") ?
       eckit::LocalConfiguration(config, "local ensemble DA.sequential") :
@@ -238,6 +274,10 @@ SequentialEnsembleSolver<MODEL, OBS>::SequentialEnsembleSolver(ObsSpaces_ & obsp
     throw eckit::BadValue("sequential: 'observation order' must be 'as read' or 'location'");
   }
   probit_ = seq.getBool("probit regression", false);
+  if (probit_ && config.has("local ensemble DA.hybrid")) {
+    throw eckit::NotImplemented("`local ensemble DA.hybrid` with `sequential.probit regression`",
+                                Here());
+  }
   cutoff_ = seq.getDouble("horizontal cutoff", 0.0);
   const std::string stateTransform = seq.getString("state transform", "rank histogram");
   if (stateTransform == "kde") {
@@ -318,6 +358,12 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   mask.mask(this->omb_);
   mask.mask(*this->invVarR_);
   for (size_t jm = 0; jm < this->Yb_->size(); ++jm) mask.mask(this->Yb_->getData(jm));
+  const bool hybrid = this->hybridInUse();
+  if (hybrid) {
+    for (size_t js = 0; js < this->hybridStaticHofX().size(); ++js) {
+      mask.mask(this->hybridStaticHofX().getData(js));
+    }
+  }
   // only the observations this task owns (patch): a distribution with halos (Halo,
   // InefficientDistribution) has an observation on several tasks, which would assimilate it
   // several times
@@ -355,6 +401,19 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   Eigen::VectorXd omb = this->omb_.packEigen(mask);
   Eigen::VectorXd yo = yodep.packEigen(mask);
   Eigen::MatrixXf yb = (this->Yb_)->packEigen(mask);
+  // hybrid: static H(x) anomalies (static members x observations), not updated; weights of the
+  // two covariances, alpha (members) and (1 - alpha) f_s (static)
+  Eigen::MatrixXf ys;
+  const size_t nstat = hybrid ? this->hybridStaticSize() : 0;
+  const double wEns = hybrid ? this->hybridWeight() : 1.0;
+  const double wStat = hybrid ? (1.0 - this->hybridWeight()) * this->hybridStaticScaling() : 0.0;
+  if (hybrid) {
+    ys = this->hybridStaticHofX().packEigen(mask);
+    ASSERT(static_cast<size_t>(ys.rows()) == nstat && ys.cols() == omb.size());
+    Log::info() << "Sequential ensemble DA: hybrid EAKF, " << nstat << " static members, "
+                << "weight alpha " << wEns << ", static scaling f_s "
+                << this->hybridStaticScaling() << std::endl;
+  }
   Eigen::VectorXd invVarR = this->invVarR_->packEigen(mask);
   ASSERT(yo.size() == omb.size() && invVarR.size() == omb.size() && yb.cols() == omb.size());
   std::vector<double> maskVec;  // 1.0 where valid, some other crazy number where masked out
@@ -554,6 +613,18 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     }
   }
 
+  // hybrid: the static anomalies of every grid point (unscaled, not updated)
+  std::vector<std::vector<Eigen::MatrixXd>> Xs;
+  if (hybrid) {
+    Xs.assign(gridIters.size(), std::vector<Eigen::MatrixXd>(ntimes));
+    for (size_t ig = 0; ig < gridIters.size(); ++ig) {
+      for (size_t itime = 0; itime < ntimes; ++itime) {
+        Xs[ig][itime] = this->hybridStaticAt(bkg_pert, gridIters[ig], itime);
+        ASSERT(Xs[ig][itime].rows() == Xc[ig][itime].rows());
+      }
+    }
+  }
+
   // prior multiplicative inflation ("inflation: mult", as the LETKF's prior covariance
   // factor): state and observation prior perturbations scaled by sqrt(mult)
   const double mult = this->inflopt_.getDouble("mult", 1.0);
@@ -682,7 +753,11 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
   // one broadcast per observation: prior (perturbations, or full probit values), increments
   // and location
   // (and obs space)
-  std::vector<double> bcast(2 * nmem + 4);
+  std::vector<double> bcast(2 * nmem + 4 + nstat);
+  // hybrid, for the current observation: its static anomalies (centred) and the blended prior
+  // variance alpha var_e + (1 - alpha) f_s var_s
+  Eigen::VectorXd ys_k_dev(nstat);
+  double priorVarHybrid = 0.0;
   std::vector<bool> assimilated(nobs_local, false);
   std::vector<double> phys(nmem);
 
@@ -698,15 +773,28 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
       Eigen::MatrixXd & Xa = Xc[ig][itime];
       // regression between observation and state ensembles
       Eigen::VectorXd beta = (Xa * ybDev.template cast<double>()) / ybDev2;
+      // hybrid: [alpha cov_e + (1 - alpha) f_s cov_s] / (alpha var_e + (1 - alpha) f_s var_s)
+      Eigen::VectorXd betaHyb;
+      if (hybrid) {
+        betaHyb = (wEns * (Xa * ybDev.template cast<double>()) / (nmem - 1.0) +
+                   wStat * (Xs[ig][itime] * ys_k_dev) / (nstat - 1.0)) / priorVarHybrid;
+      }
       if (sec_) {
-        // sample correlations (Xa: perturbations, or full values with probit regression)
+        // sample correlations of the members (Xa: perturbations, or full values with probit
+        // regression); with the hybrid the correction factor of the members' correlation
+        // multiplies the hybrid coefficient (as DART)
         for (Eigen::Index iv = 0; iv < Xa.rows(); ++iv) {
           const double xvar = (Xa.row(iv).array() - Xa.row(iv).mean()).matrix().squaredNorm();
           double r = (xvar > 0.0) ? beta(iv) * std::sqrt(ybDev2 / xvar) : 0.0;
           r = std::max(-1.0, std::min(1.0, r));
-          beta(iv) = sec_->correct(beta(iv), r);
+          if (hybrid) {
+            betaHyb(iv) = sec_->correct(betaHyb(iv), r);
+          } else {
+            beta(iv) = sec_->correct(beta(iv), r);
+          }
         }
       }
+      if (hybrid) beta = betaHyb;
       Xa.noalias() += localization * beta * dy.transpose().template cast<double>();
     }
     ++nupdated;
@@ -739,7 +827,19 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
       y_location = locations[jown];
       y_space = obsSpaceOf[jown];
 
-      if (!probit_) {
+      if (hybrid) {
+        // blended prior variance, EAKF increments of the members with it
+        const Eigen::VectorXf ysk = ys.col(jown);
+        const double ve = (yb_k.array() - yb_k.mean()).matrix().squaredNorm() / (nmem - 1.0);
+        const double vs = (ysk.array() - ysk.mean()).matrix().squaredNorm() / (nstat - 1.0);
+        const double ph = wEns * ve + wStat * vs;
+        if (ph > 0.0) {
+          this->obsEnsembleUpdateHybrid(yb_k, omb(jown), oberr_k, ph, delta_y_k);
+        } else {
+          delta_y_k.setZero();
+        }
+        for (size_t js = 0; js < nstat; ++js) bcast[2 * nmem + 4 + js] = ysk(js);
+      } else if (!probit_) {
         // calculate the observation ensemble increments (if PE owns this ob)
         this->obsEnsembleUpdate(yb_k, yo(jown), omb(jown), oberr_k,
                                 obsSpaceOf[jown], obsVarOf[jown], delta_y_k);
@@ -793,10 +893,19 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
     // answers in the L95 and QG tests).
     Eigen::VectorXf yb_k_dev = yb_k.array() - yb_k.mean();
     double yb_k_dev2 = yb_k_dev.squaredNorm();
+    if (hybrid) {
+      for (size_t js = 0; js < nstat; ++js) ys_k_dev(js) = bcast[2 * nmem + 4 + js];
+      ys_k_dev.array() -= ys_k_dev.mean();
+      priorVarHybrid = wEns * yb_k_dev2 / (nmem - 1.0) +
+                       wStat * ys_k_dev.squaredNorm() / (nstat - 1.0);
+    }
 
     // if there is no spread in the obs ensemble, skip it. otherwise, update the
-    // subsequent obs ensembles and state ensemble
-    if (yb_k_dev2 > 0.0) {
+    // subsequent obs ensembles and state ensemble (hybrid: no spread in either part).
+    // The members' own spread is still needed for their regression (yb_k_dev2 > 0 is not
+    // required with the hybrid: the members are then shifted by the static part alone).
+    if (hybrid ? (priorVarHybrid > 0.0) : (yb_k_dev2 > 0.0)) {
+      if (yb_k_dev2 <= 0.0) yb_k_dev2 = 1.0;   // hybrid only: no division by zero below
       // iterate over the observation prior ensembles on this PE not assimilated yet (within
       // the latitude band of the cutoff, if given)
       size_t ofirst, olast;
@@ -818,12 +927,24 @@ void SequentialEnsembleSolver<MODEL, OBS>::measurementUpdate(const IncrementSet_
 
           // calculate regression between the two observation ensembles
           double beta = yb_k_dev.dot(yb_j) / yb_k_dev2;
+          double betaHyb = 0.0;
+          if (hybrid) {
+            const Eigen::VectorXf ysj = ys.col(jj);
+            betaHyb = (wEns * yb_k_dev.dot(yb_j) / (nmem - 1.0) +
+                       wStat * ys_k_dev.dot(ysj.template cast<double>()) / (nstat - 1.0)) /
+                      priorVarHybrid;
+          }
           if (sec_) {
             const double jvar = (yb_j.array() - yb_j.mean()).matrix().squaredNorm();
             double r = (jvar > 0.0) ? beta * std::sqrt(yb_k_dev2 / jvar) : 0.0;
             r = std::max(-1.0, std::min(1.0, r));
-            beta = sec_->correct(beta, r);
+            if (hybrid) {
+              betaHyb = sec_->correct(betaHyb, r);
+            } else {
+              beta = sec_->correct(beta, r);
+            }
           }
+          if (hybrid) beta = betaHyb;
 
           delta_y_j = localization * beta * delta_y_k;
           if (!probit_) {

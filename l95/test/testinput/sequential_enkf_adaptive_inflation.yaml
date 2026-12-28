@@ -50,7 +50,7 @@ local ensemble DA:
 output:
   datadir: Data
   date: *date
-  exp: enkf.%{member}%
+  exp: enkf_adaptive_inflation.%{member}%
   type: an
 
 test:

@@ -1,0 +1,56 @@
+# One observation, no localization (lengthscale 1000 on [0, 1)), no inflation: the hybrid
+# Deterministic LETKF gives the Kalman mean of the hybrid covariance, the same as the other solver
+# (eakf_hybrid_oneobs / letkf_hybrid_oneobs, compared by oops_l95_hybrid_oneobs_compare).
+time window:
+  begin: 2010-01-01T21:00:00Z
+  length: PT6H
+
+geometry:
+  resol: 40
+
+# use 3D for middle of the window
+background:
+  members from template:
+    template:
+      date: &date 2010-01-02T00:00:00Z
+      filename: Data/forecast.ens.%mem%.2010-01-01T00:00:00Z.P1D.l95
+    pattern: %mem%
+    nmembers: 5
+
+observations:
+  observers:
+  - obs error:
+      covariance model: diagonal
+    obs localizations:
+      - lengthscale: 1000.
+    obs space:
+      obsdatain:
+        obsfile: Data/oneobs3d.2010-01-02T00:00:00Z.obt
+      obsdataout:
+        obsfile: Data/letkf_hybrid_oneobs.2010-01-02T00:00:00Z.obt
+    obs operator: {}
+
+driver:
+  do test prints: true
+  save posterior mean: true
+
+local ensemble DA:
+  solver: Deterministic LETKF
+  hybrid:
+    weight: 0.5
+    static covariance:
+      covariance model: L95Error
+      date: 2010-01-02T00:00:00Z
+      length_scale: 1.0
+      standard_deviation: 0.6
+    static sample size: 20
+
+output:
+  datadir: Data
+  date: *date
+  exp: letkf_hybrid_oneobs.%{member}%
+  type: an
+
+test:
+  reference filename: testoutput/letkf_hybrid_oneobs.test
+  test output filename: testoutput/letkf_hybrid_oneobs.out
